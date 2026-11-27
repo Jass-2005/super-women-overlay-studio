@@ -1,0 +1,500 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="Apply 4:5, 9:16, 1:1, and 16:9 overlays to your photos with precision fit, zero image cropping, frosted blur extension, custom overlays, serial watermarks, and batch export.">
+  <title>Photo Overlay Studio | Pro Campaign Edition</title>
+  <link rel="stylesheet" href="style.css?v=3.0">
+</head>
+<body>
+  <!-- Header Bar -->
+  <header class="app-header">
+    <div class="header-branding">
+      <div class="logo-badge" aria-hidden="true">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <rect x="3" y="3" width="18" height="18" rx="3" ry="3"/>
+          <circle cx="8.5" cy="8.5" r="1.5"/>
+          <polyline points="21 15 16 10 5 21"/>
+        </svg>
+      </div>
+      <div>
+        <h1 class="app-title">Photo Overlay Studio</h1>
+        <p class="app-subtitle">Campaign Overlay Engine &bull; Multi-Ratio Precision Studio</p>
+      </div>
+    </div>
+    
+    <nav class="header-actions" aria-label="Quick Actions">
+      <button type="button" id="copyClipboardBtn" class="btn btn-outline" disabled title="Copy current photo directly to clipboard for WhatsApp Web or Telegram">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+        </svg>
+        <span>Copy Image</span>
+      </button>
+
+      <button type="button" id="themeToggleBtn" class="btn btn-ghost" title="Toggle Theme (Dark / Light)" aria-label="Toggle Theme">
+        <span class="theme-icon-dark" aria-hidden="true">🌙</span>
+        <span class="theme-icon-light" aria-hidden="true">☀️</span>
+        <span class="btn-text">Theme</span>
+      </button>
+
+      <button type="button" id="batchExportBtn" class="btn btn-primary" disabled title="Export all loaded photos">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+          <polyline points="7 10 12 15 17 10"/>
+          <line x1="12" y1="15" x2="12" y2="3"/>
+        </svg>
+        <span>Export All</span>
+      </button>
+    </nav>
+  </header>
+
+  <!-- Main Workspace -->
+  <main class="app-workspace">
+    <!-- Left Sidebar: Controls & Options -->
+    <aside class="sidebar-panel" aria-label="Control Panel">
+      
+      <!-- 1. Ratio Selector (Extended with 1:1 and 16:9) -->
+      <section class="control-card">
+        <h2 class="card-title">1. Select Aspect Ratio</h2>
+        <fieldset class="ratio-selector" id="ratioFieldset">
+          <legend class="sr-only">Choose Aspect Ratio Overlay</legend>
+          
+          <label class="ratio-option" for="ratio_4_5">
+            <input type="radio" name="aspectRatio" id="ratio_4_5" value="4:5" checked>
+            <div class="ratio-card-content">
+              <span class="ratio-preview-box ratio-box-4-5" aria-hidden="true"></span>
+              <div class="ratio-meta">
+                <span class="ratio-title">4:5 Feed</span>
+                <span class="ratio-dim">1080 &times; 1350</span>
+              </div>
+            </div>
+          </label>
+
+          <label class="ratio-option" for="ratio_9_16">
+            <input type="radio" name="aspectRatio" id="ratio_9_16" value="9:16">
+            <div class="ratio-card-content">
+              <span class="ratio-preview-box ratio-box-9-16" aria-hidden="true"></span>
+              <div class="ratio-meta">
+                <span class="ratio-title">9:16 Story</span>
+                <span class="ratio-dim">1080 &times; 1920</span>
+              </div>
+            </div>
+          </label>
+
+          <label class="ratio-option" for="ratio_1_1">
+            <input type="radio" name="aspectRatio" id="ratio_1_1" value="1:1">
+            <div class="ratio-card-content">
+              <span class="ratio-preview-box ratio-box-1-1" aria-hidden="true"></span>
+              <div class="ratio-meta">
+                <span class="ratio-title">1:1 Square</span>
+                <span class="ratio-dim">1080 &times; 1080</span>
+              </div>
+            </div>
+          </label>
+
+          <label class="ratio-option" for="ratio_16_9">
+            <input type="radio" name="aspectRatio" id="ratio_16_9" value="16:9">
+            <div class="ratio-card-content">
+              <span class="ratio-preview-box ratio-box-16-9" aria-hidden="true"></span>
+              <div class="ratio-meta">
+                <span class="ratio-title">16:9 Banner</span>
+                <span class="ratio-dim">1920 &times; 1080</span>
+              </div>
+            </div>
+          </label>
+        </fieldset>
+      </section>
+
+      <!-- 2. Image Upload Area -->
+      <section class="control-card">
+        <div class="card-header-flex">
+          <h2 class="card-title">2. Add Photos</h2>
+          <span class="queue-counter" id="queueCount">0 photos</span>
+        </div>
+
+        <input type="file" id="fileInput" accept="image/jpeg,image/png,image/webp,image/avif,image/bmp" multiple style="display:none;" aria-hidden="true">
+        <div class="drop-zone" id="dropZone" tabindex="0" role="button" aria-label="Drop photos here or click to select">
+          <svg class="upload-icon" width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/>
+            <path d="M12 12v9"/>
+            <path d="m16 16-4-4-4 4"/>
+          </svg>
+          <p class="drop-primary-text">Click or Drag &amp; Drop Photos</p>
+          <p class="drop-secondary-text">Supports multiple JPG, PNG, WEBP files</p>
+          <button type="button" class="btn btn-secondary btn-sm" id="selectFilesBtn">Browse Photos</button>
+        </div>
+
+        <!-- Thumbnails Queue -->
+        <div class="queue-container" id="queueContainer" aria-label="Uploaded Photos Queue">
+          <div class="queue-list" id="queueList" role="list"></div>
+        </div>
+      </section>
+
+      <!-- 3. Bottom-Left Faint Serial Watermark (NEW) -->
+      <section class="control-card highlight-card">
+        <div class="card-header-flex">
+          <h2 class="card-title">3. Bottom-Left Watermark</h2>
+          <span class="badge badge-accent">Serial SNO</span>
+        </div>
+
+        <div class="form-group checkbox-row">
+          <label class="custom-checkbox">
+            <input type="checkbox" id="enableWatermarkCheck" checked>
+            <span class="checkbox-box"></span>
+            <span class="checkbox-text font-bold">Enable Faint Bottom-Left Watermark</span>
+          </label>
+        </div>
+
+        <!-- Watermark Preset Selection -->
+        <div class="form-group" id="watermarkPresetGroup">
+          <label for="watermarkPresetSelect" class="form-label">Watermark Format Preset:</label>
+          <select id="watermarkPresetSelect" class="form-select">
+            <option value="sm_superwoman" selected>YENOH-RS-SM-{DATE}-{SNO} (Sonia Maan Super Woman)</option>
+            <option value="sl_bl">YENOH-SL-BL-{DATE}-{SNO} (Samrala - Barjinder Lopon)</option>
+            <option value="pb_gen">YENOH-PB-GEN-{DATE}-{SNO} (Punjab General Campaign)</option>
+            <option value="custom">Custom Format / Prefix</option>
+          </select>
+        </div>
+
+        <!-- Custom Prefix Input (if custom selected) -->
+        <div class="form-group" id="customWatermarkGroup" style="display: none;">
+          <label for="customWatermarkInput" class="form-label">Custom Prefix Code:</label>
+          <input type="text" id="customWatermarkInput" class="form-select" placeholder="e.g. YENOH-PB-01">
+        </div>
+
+        <!-- Date & Starting SNO Inputs -->
+        <div class="pan-controls-grid" id="watermarkConfigGrid">
+          <div class="form-group">
+            <label for="watermarkDateInput" class="form-label">Date (DDMMYY):</label>
+            <input type="text" id="watermarkDateInput" class="form-select" maxlength="8">
+          </div>
+          <div class="form-group">
+            <label for="watermarkStartSnoInput" class="form-label">Starting SNO:</label>
+            <input type="number" id="watermarkStartSnoInput" class="form-select" min="1" max="99999" value="1">
+          </div>
+        </div>
+
+        <!-- Watermark Opacity & Preview Pill -->
+        <div class="form-group">
+          <div class="slider-header">
+            <label for="watermarkOpacitySlider" class="form-label">Watermark Opacity (Faintness):</label>
+            <span class="slider-value" id="watermarkOpacityValue">45%</span>
+          </div>
+          <input type="range" id="watermarkOpacitySlider" min="15" max="90" value="45" class="form-range">
+        </div>
+
+        <div class="watermark-live-preview">
+          <span class="form-label">Preview on Active Photo:</span>
+          <code class="watermark-code-badge" id="watermarkPreviewBadge">YENOH-RS-SM-271126-001</code>
+        </div>
+      </section>
+
+      <!-- 4. Frosted Blur Extension & Smart Gradients -->
+      <section class="control-card">
+        <div class="card-header-flex">
+          <h2 class="card-title">4. Background &amp; Framing</h2>
+          <span class="badge">Zero Crop</span>
+        </div>
+
+        <div class="form-group">
+          <label for="bgTypeSelect" class="form-label">Backdrop Fill Mode:</label>
+          <select id="bgTypeSelect" class="form-select">
+            <option value="frosted" selected>Frosted Blur Extension (Recommended)</option>
+            <option value="gradient">Smart Dynamic Color Gradient (Extracted from Photo)</option>
+            <option value="dark">Solid Dark Charcoal (#18181b)</option>
+            <option value="white">Solid Clean White (#ffffff)</option>
+            <option value="transparent">Transparent / Alpha</option>
+          </select>
+        </div>
+
+        <!-- Framing Mode -->
+        <div class="form-group">
+          <label for="framingSelect" class="form-label">Framing / Fit Style:</label>
+          <select id="framingSelect" class="form-select">
+            <option value="fit-width" selected>Fit Full Width (Extend Top &amp; Bottom - Like Sample)</option>
+            <option value="contain">Fit Entire Image (Proportional / Zero Crop)</option>
+            <option value="fit-height">Fit Full Height (Extend Left &amp; Right)</option>
+            <option value="cover">Fill Entire Canvas (Crop to fit)</option>
+          </select>
+        </div>
+
+        <!-- Frosted Blur Style Preset -->
+        <div class="form-group" id="frostedStyleGroup">
+          <label for="frostedStyleSelect" class="form-label">Frosted Glass Appearance:</label>
+          <select id="frostedStyleSelect" class="form-select">
+            <option value="glass" selected>Aesthetic Frosted Glass (Clean &amp; Smooth)</option>
+            <option value="bright">Frosted Glass + Soft White Sheen</option>
+            <option value="dark">Frosted Dark Glass (Deep Contrast)</option>
+            <option value="vibrant">Vibrant Frosted (Rich Saturated Colors)</option>
+          </select>
+        </div>
+
+        <!-- Blur Amount Slider -->
+        <div class="form-group" id="blurRadiusGroup">
+          <div class="slider-header">
+            <label for="blurRadiusSlider" class="form-label">Frosted Blur Strength:</label>
+            <span class="slider-value" id="blurRadiusValue">45px</span>
+          </div>
+          <input type="range" id="blurRadiusSlider" min="10" max="90" value="45" class="form-range">
+        </div>
+
+        <!-- Foreground Edge Style -->
+        <div class="form-group">
+          <label for="edgeStyleSelect" class="form-label">Photo Edge Transition:</label>
+          <select id="edgeStyleSelect" class="form-select">
+            <option value="crisp" selected>Clean Crisp Edge (Identical to Sample)</option>
+            <option value="shadow">Subtle Depth Drop Shadow</option>
+            <option value="soft">Soft Feathered Edge</option>
+          </select>
+        </div>
+      </section>
+
+      <!-- 5. Campaign Caption / Name Badge Layer (NEW) -->
+      <section class="control-card">
+        <div class="card-header-flex">
+          <h2 class="card-title">5. Caption &amp; Name Badge</h2>
+          <span class="badge">Optional</span>
+        </div>
+
+        <div class="form-group checkbox-row">
+          <label class="custom-checkbox">
+            <input type="checkbox" id="enableCaptionCheck">
+            <span class="checkbox-box"></span>
+            <span class="checkbox-text font-bold">Add Name / Location Badge</span>
+          </label>
+        </div>
+
+        <div id="captionFieldsGroup" style="display: none;" class="caption-controls-block">
+          <div class="form-group">
+            <label for="captionTextInput" class="form-label">Badge Text (e.g. Leader / Village / Title):</label>
+            <input type="text" id="captionTextInput" class="form-select" placeholder="e.g. ਬਰਜਿੰਦਰ ਸਿੰਘ ਲੋਂਪੋਂ | ਹਲਕਾ ਸਮਰਾਲਾ">
+          </div>
+
+          <div class="pan-controls-grid">
+            <div class="form-group">
+              <label for="captionPositionSelect" class="form-label">Position:</label>
+              <select id="captionPositionSelect" class="form-select">
+                <option value="bottom-center" selected>Bottom Center</option>
+                <option value="lower-third">Lower Third</option>
+                <option value="top-center">Top Center</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="captionStyleSelect" class="form-label">Badge Style:</label>
+              <select id="captionStyleSelect" class="form-select">
+                <option value="glass" selected>Dark Glass Pill</option>
+                <option value="gold">Gold &amp; Navy Pill</option>
+                <option value="clean">Clean Minimal Text</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. Photo Position & Scale -->
+      <section class="control-card">
+        <h2 class="card-title">6. Photo Position &amp; Scale</h2>
+
+        <div class="form-group">
+          <div class="slider-header">
+            <label for="zoomSlider" class="form-label">Scale / Zoom:</label>
+            <span class="slider-value" id="zoomValue">100%</span>
+          </div>
+          <input type="range" id="zoomSlider" min="50" max="250" value="100" class="form-range">
+        </div>
+
+        <div class="pan-controls-grid">
+          <div class="form-group">
+            <label for="panXSlider" class="form-label">Position X:</label>
+            <input type="range" id="panXSlider" min="-600" max="600" value="0" class="form-range">
+          </div>
+          <div class="form-group">
+            <label for="panYSlider" class="form-label">Position Y:</label>
+            <input type="range" id="panYSlider" min="-600" max="600" value="0" class="form-range">
+          </div>
+        </div>
+
+        <div class="button-bar-grid">
+          <button type="button" id="rotateLeftBtn" class="btn btn-outline btn-sm" title="Rotate Left 90°">
+            ↺ Rotate 90°
+          </button>
+          <button type="button" id="flipHBtn" class="btn btn-outline btn-sm" title="Flip Horizontally">
+            ⇄ Flip
+          </button>
+          <button type="button" id="resetTransformBtn" class="btn btn-outline btn-sm" title="Reset image alignment">
+            ⟲ Reset
+          </button>
+        </div>
+      </section>
+
+      <!-- 7. Overlay Configuration -->
+      <section class="control-card">
+        <div class="card-header-flex">
+          <h2 class="card-title">7. Overlay Layer</h2>
+          <button type="button" id="addNewOverlayBtn" class="btn btn-outline btn-sm" title="Upload and add a new custom overlay">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true">
+              <line x1="12" y1="5" x2="12" y2="19"></line>
+              <line x1="5" y1="12" x2="19" y2="12"></line>
+            </svg>
+            <span>+ Add Overlay</span>
+          </button>
+          <input type="file" id="overlayFileInput" accept="image/png,image/webp" class="sr-only">
+        </div>
+        
+        <div class="form-group checkbox-row">
+          <label class="custom-checkbox">
+            <input type="checkbox" id="showOverlayCheck" checked>
+            <span class="checkbox-box"></span>
+            <span class="checkbox-text font-bold">Show Overlay Layer</span>
+          </label>
+        </div>
+
+        <div class="form-group">
+          <label for="activeOverlaySelect" class="form-label">Choose Overlay for Current Ratio:</label>
+          <select id="activeOverlaySelect" class="form-select"></select>
+        </div>
+
+        <div class="overlay-gallery" id="overlayGallery" aria-label="Available Overlays"></div>
+        <div class="overlay-meta-info" id="overlayMetaInfo"></div>
+
+        <div class="form-group">
+          <div class="slider-header">
+            <label for="overlayOpacitySlider" class="form-label">Overlay Opacity:</label>
+            <span class="slider-value" id="opacityValue">100%</span>
+          </div>
+          <input type="range" id="overlayOpacitySlider" min="10" max="100" value="100" class="form-range">
+        </div>
+      </section>
+
+      <!-- 8. Export Options (With ZIP / Individual Selector) -->
+      <section class="control-card">
+        <h2 class="card-title">8. Export Options</h2>
+        
+        <div class="form-group">
+          <label for="exportFormatSelect" class="form-label">Format &amp; Quality:</label>
+          <select id="exportFormatSelect" class="form-select">
+            <option value="png" selected>PNG (Lossless - Recommended)</option>
+            <option value="jpeg">JPEG (High Quality 95%)</option>
+            <option value="webp">WEBP (Optimized)</option>
+          </select>
+        </div>
+
+        <div class="form-group">
+          <label for="batchDownloadModeSelect" class="form-label">Batch Export Mode:</label>
+          <select id="batchDownloadModeSelect" class="form-select">
+            <option value="zip" selected>Single ZIP Archive (Recommended for Multiple)</option>
+            <option value="direct">Direct Individual Downloads</option>
+          </select>
+        </div>
+
+        <div class="export-actions-grid">
+          <button type="button" id="downloadCurrentBtn" class="btn btn-success btn-lg" disabled>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="7 10 12 15 17 10"/>
+              <line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            <span>Download Photo</span>
+          </button>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Center/Right: Live Canvas Preview Area -->
+    <section class="preview-stage" aria-label="Live Visual Preview">
+      <div class="stage-toolbar">
+        <div class="stage-info">
+          <span class="status-indicator"></span>
+          <span id="stageDimensionText">Resolution: 1080 &times; 1350 px (4:5)</span>
+          <span class="fit-indicator-badge" id="fitStatusBadge">Frosted Blur Extension (Zero Crop)</span>
+        </div>
+        <div class="stage-hints">
+          <span class="hint-pill">🖱️ Drag photo to position</span>
+          <span class="hint-pill">🔍 Scroll wheel to zoom</span>
+        </div>
+      </div>
+
+      <!-- Preview Viewport -->
+      <div class="canvas-viewport" id="canvasViewport">
+        <figure class="canvas-wrapper ratio-4-5" id="canvasWrapper">
+          <canvas id="mainCanvas" width="1080" height="1350" aria-label="Composed Image Canvas"></canvas>
+          
+          <!-- Empty State Overlay -->
+          <div class="canvas-empty-state" id="emptyState">
+            <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2">
+              <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
+              <circle cx="8.5" cy="8.5" r="1.5"/>
+              <polyline points="21 15 16 10 5 21"/>
+            </svg>
+            <h3>No Photo Selected</h3>
+            <p>Upload a photo or drag &amp; drop an image here to apply the overlay and watermark</p>
+            <button type="button" class="btn btn-secondary" id="emptySelectBtn">Browse Photo</button>
+          </div>
+        </figure>
+      </div>
+
+      <!-- Live Notification Banner -->
+      <div class="notification-toast" id="notificationToast" role="alert" aria-live="polite"></div>
+    </section>
+  </main>
+
+  <!-- Add Custom Overlay Dialog -->
+  <dialog class="custom-dialog" id="addOverlayDialog" aria-labelledby="overlayDialogTitle">
+    <form method="dialog" id="addOverlayForm" class="dialog-content">
+      <div class="dialog-header">
+        <h3 id="overlayDialogTitle">Add New Overlay</h3>
+        <button type="button" class="dialog-close-btn" id="closeOverlayDialogBtn" aria-label="Close dialog">&times;</button>
+      </div>
+
+      <div class="overlay-dialog-body">
+        <div class="overlay-preview-container">
+          <img id="newOverlayPreviewImg" src="" alt="Overlay preview" class="overlay-preview-img">
+          <div class="overlay-preview-meta" id="newOverlayMetaText">Dimensions: -</div>
+        </div>
+
+        <div class="form-group">
+          <label for="newOverlayNameInput" class="form-label">Overlay Name / Title:</label>
+          <input type="text" id="newOverlayNameInput" class="form-select" placeholder="e.g. Campaign Summer 2026" required>
+        </div>
+
+        <div class="form-group">
+          <label for="newOverlayRatioSelect" class="form-label">Target Aspect Ratio:</label>
+          <select id="newOverlayRatioSelect" class="form-select">
+            <option value="auto">Auto-Detect from image dimensions</option>
+            <option value="4:5">4:5 Feed Post (1080 × 1350)</option>
+            <option value="9:16">9:16 Story / Reel (1080 × 1920)</option>
+            <option value="1:1">1:1 Square (1080 × 1080)</option>
+            <option value="16:9">16:9 Banner (1920 × 1080)</option>
+            <option value="both">All Ratios (Adaptable)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="dialog-footer">
+        <button type="button" class="btn btn-outline" id="cancelAddOverlayBtn">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="confirmAddOverlayBtn">Save &amp; Use Overlay</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Exporting Progress Modal -->
+  <dialog class="progress-dialog" id="progressDialog" aria-labelledby="dialogTitle">
+    <div class="dialog-content">
+      <h3 id="dialogTitle">Exporting Photos...</h3>
+      <div class="progress-bar-track">
+        <div class="progress-bar-fill" id="progressBarFill" style="width: 0%"></div>
+      </div>
+      <p id="progressStatusText">Preparing exports...</p>
+    </div>
+  </dialog>
+
+  <!-- JSZip for single-click ZIP bundle downloads -->
+  <script src="jszip.min.js?v=3.0"></script>
+  <!-- Overlay Data Script -->
+  <script src="overlay_data.js?v=3.0"></script>
+  <!-- Application Logic -->
+  <script src="app.js?v=3.0"></script>
+</body>
+</html>

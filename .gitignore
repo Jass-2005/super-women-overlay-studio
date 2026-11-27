@@ -1,0 +1,18 @@
+# Large archives & exports
+*.zip
+27 nov post/
+output/
+WhatsApp Unknown*/
+
+# Confidential / Local documents & invoices
+*.pdf
+
+# Python & Environment
+__pycache__/
+*.py[cod]
+.env
+.venv/
+
+# OS metadata
+.DS_Store
+Thumbs.db
