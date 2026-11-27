@@ -1,10 +1,10 @@
 @echo off
-title Photo Overlay Studio (4:5 & 9:16)
+title Photo & Video Overlay Studio (HEIC + All Formats)
 echo ===================================================
-echo     Photo Overlay Studio - 4:5 and 9:16
+echo   Photo & Video Overlay Studio - All Ratios & HEIC
 echo ===================================================
-echo Starting local web server...
+echo Starting Smart Media Studio Server...
 echo Opening in your browser...
 start http://localhost:8080/
-python -m http.server 8080
+python studio_server.py
 pause

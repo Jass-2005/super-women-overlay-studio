@@ -1064,6 +1064,46 @@ body {
   transition: width var(--transition-fast);
 }
 
+/* Queue Thumbnail Media Type Badge (VIDEO / HEIC) */
+.queue-thumb-badge {
+  position: absolute;
+  bottom: var(--space-4);
+  left: var(--space-4);
+  background-color: rgba(15, 23, 42, 0.85);
+  color: #ffffff;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 1px var(--space-4);
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  pointer-events: none;
+}
+
+/* Video Playback Control Bar (8px Grid, CSS Variables) */
+.video-player-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-16);
+  padding: var(--space-8) var(--space-16);
+  background-color: var(--bg-surface);
+  border-top: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.video-seek-slider {
+  flex: 1;
+  min-width: 140px;
+}
+
+.video-time-display {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+  min-width: 84px;
+  text-align: center;
+}
+
 /* --------------------------------------------------------------------------
    Accessibility: prefers-reduced-motion
    -------------------------------------------------------------------------- */

@@ -114,7 +114,13 @@
     isDragging: false,
     dragStart: { x: 0, y: 0 },
     initialPan: { x: 0, y: 0 },
-    pendingNewOverlay: null
+    pendingNewOverlay: null,
+    videoLoopId: null,
+    backendCapabilities: {
+      available: false,
+      heif: false,
+      ffmpeg: false
+    }
   };
 
   // --- DOM Elements ---
@@ -206,6 +212,14 @@
     mainCanvas: document.getElementById('mainCanvas'),
     emptyState: document.getElementById('emptyState'),
     emptySelectBtn: document.getElementById('emptySelectBtn'),
+
+    // Video Player Bar
+    videoPlayerBar: document.getElementById('videoPlayerBar'),
+    videoPlayPauseBtn: document.getElementById('videoPlayPauseBtn'),
+    videoSeekSlider: document.getElementById('videoSeekSlider'),
+    videoTimeDisplay: document.getElementById('videoTimeDisplay'),
+    videoMuteBtn: document.getElementById('videoMuteBtn'),
+    videoSnapshotBtn: document.getElementById('videoSnapshotBtn'),
 
     // Notifications & Dialogs
     notificationToast: document.getElementById('notificationToast'),
@@ -311,6 +325,22 @@
 
   // --- Initialize Application ---
   function init() {
+    // Check if local smart media backend (studio_server.py) is active
+    fetch('/api/health', { cache: 'no-store' })
+      .then(res => (res.ok ? res.json() : null))
+      .then(data => {
+        if (data && data.ok) {
+          state.backendCapabilities = {
+            available: true,
+            heif: Boolean(data.heif),
+            ffmpeg: Boolean(data.ffmpeg)
+          };
+        }
+      })
+      .catch(() => {
+        // Static mode without Python backend; browser heic2any handles HEIC
+      });
+
     // Populate date default
     if (elements.watermarkDateInput) {
       elements.watermarkDateInput.value = state.watermarkDate;
@@ -770,6 +800,33 @@
       elements.copyClipboardBtn.addEventListener('click', copyCanvasToClipboard);
     }
 
+    // Video Player Bar Controls
+    if (elements.videoPlayPauseBtn) {
+      elements.videoPlayPauseBtn.addEventListener('click', toggleActiveVideoPlayback);
+    }
+    if (elements.videoSeekSlider) {
+      elements.videoSeekSlider.addEventListener('input', (e) => {
+        const media = getActivePhoto();
+        if (!media || media.mediaType !== 'video' || !media.video) return;
+        const duration = media.video.duration || 0;
+        const pct = parseFloat(e.target.value) || 0;
+        media.video.currentTime = (pct / 100) * duration;
+        updateVideoPlayerUI(media);
+        renderCanvas();
+      });
+    }
+    if (elements.videoMuteBtn) {
+      elements.videoMuteBtn.addEventListener('click', () => {
+        const media = getActivePhoto();
+        if (!media || media.mediaType !== 'video' || !media.video) return;
+        media.video.muted = !media.video.muted;
+        updateVideoPlayerUI(media);
+      });
+    }
+    if (elements.videoSnapshotBtn) {
+      elements.videoSnapshotBtn.addEventListener('click', snapshotActiveVideoFrame);
+    }
+
     window.addEventListener('keydown', handleKeyboardShortcuts);
   }
 
@@ -998,6 +1055,254 @@
     elements.html.setAttribute('data-theme', newTheme);
   }
 
+  // --- Media Type Detection Helpers ---
+  function isHeicFile(file) {
+    if (!file) return false;
+    return /\.(heic|heif)$/i.test(file.name || '') || /image\/hei[cf]/i.test(file.type || '');
+  }
+
+  function isExoticImageFile(file) {
+    if (!file) return false;
+    return isHeicFile(file) || /\.(tiff?|tga|ico|jfif|psd|raw|cr2|nef|arw|dng)$/i.test(file.name || '');
+  }
+
+  function isVideoFile(file) {
+    if (!file) return false;
+    const hasVidType = file.type && file.type.startsWith('video/');
+    const hasVidExt = /\.(mp4|mov|m4v|webm|mkv|avi|wmv|flv|3gp|3g2|ts|mts|m2ts|ogv|mpg|mpeg)$/i.test(file.name || '');
+    return hasVidType || hasVidExt;
+  }
+
+  function isImageFile(file) {
+    if (!file) return false;
+    const hasImgType = file.type && file.type.startsWith('image/');
+    const hasImgExt = /\.(jpe?g|png|webp|avif|bmp|gif|svg|heic|heif|tiff?|tga|ico|jfif)$/i.test(file.name || '');
+    return hasImgType || hasImgExt || isExoticImageFile(file);
+  }
+
+  function formatDuration(seconds) {
+    if (!isFinite(seconds) || seconds < 0) return '0:00';
+    const mins = Math.floor(seconds / 60);
+    const secs = Math.floor(seconds % 60);
+    return `${mins}:${String(secs).padStart(2, '0')}`;
+  }
+
+  async function convertImageToDisplayableUrl(file) {
+    // 1. Try fast native backend converter (handles HEIC via pillow-heif + TIFF + EXIF orientation)
+    if (state.backendCapabilities.available) {
+      try {
+        const res = await fetch(`/api/convert-image?filename=${encodeURIComponent(file.name || 'image.heic')}`, {
+          method: 'POST',
+          body: file
+        });
+        if (res.ok) {
+          const blob = await res.blob();
+          return URL.createObjectURL(blob);
+        }
+      } catch (err) {
+        console.warn('Backend image convert fallback triggered:', err);
+      }
+    }
+
+    // 2. Client-side HEIC/HEIF conversion using heic2any (works offline/GitHub Pages too!)
+    if (typeof window.heic2any === 'function') {
+      const converted = await window.heic2any({
+        blob: file,
+        toType: 'image/jpeg',
+        quality: 0.94
+      });
+      const blob = Array.isArray(converted) ? converted[0] : converted;
+      return URL.createObjectURL(blob);
+    }
+
+    throw new Error('No HEIC decoder available for ' + file.name);
+  }
+
+  function loadHtmlImage(srcUrl) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = (err) => reject(err);
+      img.src = srcUrl;
+    });
+  }
+
+  async function loadImageMedia(file) {
+    let displayUrl = null;
+    let img = null;
+    let badgeTag = isHeicFile(file) ? 'HEIC' : null;
+
+    if (isExoticImageFile(file)) {
+      showToast(`Converting ${file.name}...`);
+      displayUrl = await convertImageToDisplayableUrl(file);
+      img = await loadHtmlImage(displayUrl);
+    } else {
+      displayUrl = URL.createObjectURL(file);
+      try {
+        img = await loadHtmlImage(displayUrl);
+      } catch (nativeErr) {
+        // Fallback: handles .jpg/.png files that actually carry HEIC or raw camera bytes!
+        URL.revokeObjectURL(displayUrl);
+        showToast(`Decoding ${file.name}...`);
+        displayUrl = await convertImageToDisplayableUrl(file);
+        img = await loadHtmlImage(displayUrl);
+        badgeTag = 'CONVERTED';
+      }
+    }
+
+    return {
+      id: 'media_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5),
+      mediaType: 'image',
+      badgeTag: badgeTag,
+      file: file,
+      name: file.name.replace(/\.[^/.]+$/, ''),
+      srcUrl: displayUrl,
+      img: img,
+      video: null,
+      scale: 1.0,
+      panX: 0,
+      panY: 0,
+      rotation: 0,
+      flipH: false,
+      bgType: 'frosted',
+      framingMode: 'fit-width',
+      frostedStyle: 'glass',
+      blurRadius: 45,
+      edgeStyle: 'crisp'
+    };
+  }
+
+  function tryLoadVideoElement(srcUrl, timeoutMs = 4500) {
+    return new Promise((resolve, reject) => {
+      const video = document.createElement('video');
+      video.muted = true;
+      video.playsInline = true;
+      video.loop = true;
+      video.preload = 'auto';
+      video.crossOrigin = 'anonymous';
+
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          reject(new Error('Video metadata timeout'));
+        }
+      }, timeoutMs);
+
+      function cleanupListeners() {
+        video.removeEventListener('loadeddata', onLoaded);
+        video.removeEventListener('error', onError);
+      }
+
+      function onLoaded() {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanupListeners();
+        if (video.videoWidth > 0 && video.videoHeight > 0) {
+          resolve(video);
+        } else {
+          reject(new Error('No readable video frames'));
+        }
+      }
+
+      function onError() {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanupListeners();
+        reject(new Error('Browser could not decode video natively'));
+      }
+
+      video.addEventListener('loadeddata', onLoaded);
+      video.addEventListener('error', onError);
+      video.src = srcUrl;
+      video.load();
+    });
+  }
+
+  async function captureVideoThumbImage(video) {
+    const targetSeek = Math.min(0.15, Math.max(0, (video.duration || 1) * 0.05));
+    await new Promise((resolve) => {
+      let done = false;
+      const onSeeked = () => {
+        if (done) return;
+        done = true;
+        video.removeEventListener('seeked', onSeeked);
+        resolve();
+      };
+      video.addEventListener('seeked', onSeeked);
+      setTimeout(() => {
+        if (!done) {
+          done = true;
+          video.removeEventListener('seeked', onSeeked);
+          resolve();
+        }
+      }, 600);
+      video.currentTime = targetSeek;
+    });
+
+    const thumbCanvas = document.createElement('canvas');
+    const vw = video.videoWidth || 320;
+    const vh = video.videoHeight || 240;
+    const scale = Math.min(1, 240 / Math.max(vw, vh));
+    thumbCanvas.width = Math.max(1, Math.round(vw * scale));
+    thumbCanvas.height = Math.max(1, Math.round(vh * scale));
+    thumbCanvas.getContext('2d').drawImage(video, 0, 0, thumbCanvas.width, thumbCanvas.height);
+
+    const thumbUrl = thumbCanvas.toDataURL('image/jpeg', 0.82);
+    return await loadHtmlImage(thumbUrl);
+  }
+
+  async function loadVideoMedia(file) {
+    let playUrl = URL.createObjectURL(file);
+    let video = null;
+
+    try {
+      video = await tryLoadVideoElement(playUrl, 4000);
+    } catch (nativeErr) {
+      URL.revokeObjectURL(playUrl);
+      if (!state.backendCapabilities.available || !state.backendCapabilities.ffmpeg) {
+        throw new Error(`Unsupported browser video format (${file.name}). Run local server with FFmpeg to auto-convert.`);
+      }
+      showToast(`Converting video ${file.name} for browser playback...`);
+      const res = await fetch(`/api/transcode-video?filename=${encodeURIComponent(file.name || 'video.mkv')}`, {
+        method: 'POST',
+        body: file
+      });
+      if (!res.ok) {
+        throw new Error(`Server transcode failed for ${file.name}`);
+      }
+      const mp4Blob = await res.blob();
+      playUrl = URL.createObjectURL(mp4Blob);
+      video = await tryLoadVideoElement(playUrl, 10000);
+    }
+
+    const thumbImg = await captureVideoThumbImage(video);
+    video.currentTime = 0;
+
+    return {
+      id: 'media_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5),
+      mediaType: 'video',
+      badgeTag: 'VIDEO',
+      file: file,
+      name: file.name.replace(/\.[^/.]+$/, ''),
+      srcUrl: playUrl,
+      img: thumbImg,
+      video: video,
+      scale: 1.0,
+      panX: 0,
+      panY: 0,
+      rotation: 0,
+      flipH: false,
+      bgType: 'frosted',
+      framingMode: 'fit-width',
+      frostedStyle: 'glass',
+      blurRadius: 45,
+      edgeStyle: 'crisp'
+    };
+  }
+
   // --- File Loading ---
   function handleFileSelect(e) {
     if (e.target.files && e.target.files.length > 0) {
@@ -1012,65 +1317,126 @@
     }
   }
 
-  function addFilesToQueue(files) {
-    const imageFiles = files.filter(f => {
-      if (!f) return false;
-      const hasImgType = f.type && f.type.startsWith('image/');
-      const hasImgExt = /\.(jpe?g|png|webp|avif|bmp|gif|tiff|heic)$/i.test(f.name || '');
-      return hasImgType || hasImgExt;
-    });
+  async function addFilesToQueue(files) {
+    const mediaFiles = files.filter(f => isImageFile(f) || isVideoFile(f));
 
-    if (imageFiles.length === 0) {
-      showToast('Please select valid image files (JPG, PNG, WEBP)');
+    if (mediaFiles.length === 0) {
+      showToast('Unsupported file. Please drop any photo (JPG, PNG, HEIC, WEBP) or video (MP4, MOV, MKV, WEBM).');
       return;
     }
 
     let loadedCount = 0;
-    imageFiles.forEach(file => {
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        const img = new Image();
-        img.onload = () => {
-          const photoObj = {
-            id: 'photo_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5),
-            file: file,
-            name: file.name.replace(/\.[^/.]+$/, ''),
-            img: img,
-            scale: 1.0,
-            panX: 0,
-            panY: 0,
-            rotation: 0,
-            flipH: false,
-            bgType: 'frosted', // 'frosted', 'gradient', 'dark', 'white', 'transparent'
-            framingMode: 'fit-width',
-            frostedStyle: 'glass',
-            blurRadius: 45,
-            edgeStyle: 'crisp'
-          };
-          state.photos.push(photoObj);
-          loadedCount++;
+    for (const file of mediaFiles) {
+      try {
+        const mediaObj = isVideoFile(file)
+          ? await loadVideoMedia(file)
+          : await loadImageMedia(file);
 
-          if (state.activePhotoIndex === -1) {
-            setActivePhoto(0);
-          }
+        state.photos.push(mediaObj);
+        loadedCount++;
 
+        if (state.activePhotoIndex === -1) {
+          setActivePhoto(0);
+        } else {
           updateQueueUI();
           updateWatermarkPreviewUI();
-          renderCanvas();
+        }
+      } catch (err) {
+        console.error('Failed to load file:', file.name, err);
+        showToast(`Could not load ${file.name}: ${err.message}`);
+      }
+    }
 
-          if (loadedCount === imageFiles.length) {
-            showToast(`Added ${loadedCount} photo${loadedCount > 1 ? 's' : ''}`);
-          }
-        };
-        img.src = e.target.result;
-      };
-      reader.readAsDataURL(file);
-    });
+    if (loadedCount > 0) {
+      showToast(`Added ${loadedCount} media file${loadedCount > 1 ? 's' : ''}`);
+    }
+  }
+
+  function stopVideoPreviewLoop() {
+    if (state.videoLoopId) {
+      cancelAnimationFrame(state.videoLoopId);
+      state.videoLoopId = null;
+    }
+  }
+
+  function startVideoPreviewLoop() {
+    stopVideoPreviewLoop();
+    const tick = () => {
+      const active = getActivePhoto();
+      if (!active || active.mediaType !== 'video' || !active.video) {
+        state.videoLoopId = null;
+        return;
+      }
+      renderCanvas();
+      updateVideoPlayerUI(active);
+      if (!active.video.paused && !active.video.ended) {
+        state.videoLoopId = requestAnimationFrame(tick);
+      } else {
+        state.videoLoopId = null;
+      }
+    };
+    state.videoLoopId = requestAnimationFrame(tick);
+  }
+
+  function toggleActiveVideoPlayback() {
+    const active = getActivePhoto();
+    if (!active || active.mediaType !== 'video' || !active.video) return;
+    if (active.video.paused || active.video.ended) {
+      active.video.play().then(() => {
+        updateVideoPlayerUI(active);
+        startVideoPreviewLoop();
+      }).catch(err => console.warn('Playback blocked:', err));
+    } else {
+      active.video.pause();
+      stopVideoPreviewLoop();
+      updateVideoPlayerUI(active);
+      renderCanvas();
+    }
+  }
+
+  function updateVideoPlayerUI(active) {
+    if (!elements.videoPlayerBar) return;
+    if (!active || active.mediaType !== 'video' || !active.video) {
+      elements.videoPlayerBar.style.display = 'none';
+      return;
+    }
+
+    elements.videoPlayerBar.style.display = 'flex';
+    const v = active.video;
+    const duration = v.duration || 0;
+    const current = v.currentTime || 0;
+
+    if (elements.videoPlayPauseBtn) {
+      elements.videoPlayPauseBtn.textContent = v.paused ? '▶ Play' : '⏸ Pause';
+    }
+    if (elements.videoMuteBtn) {
+      elements.videoMuteBtn.textContent = v.muted ? '🔇 Muted' : '🔊 Sound On';
+    }
+    if (elements.videoSeekSlider && duration > 0) {
+      elements.videoSeekSlider.value = ((current / duration) * 100).toFixed(1);
+    }
+    if (elements.videoTimeDisplay) {
+      elements.videoTimeDisplay.textContent = `${formatDuration(current)} / ${formatDuration(duration)}`;
+    }
+  }
+
+  function snapshotActiveVideoFrame() {
+    const active = getActivePhoto();
+    if (!active) return;
+    const ratioTag = state.currentRatio.replace(':', 'x');
+    const activeIdx = Math.max(0, state.activePhotoIndex);
+    const wmTag = state.enableWatermark ? `_${getWatermarkCodeForIndex(activeIdx)}` : '';
+    const filename = `${active.name}_frame_${ratioTag}${wmTag}.png`;
+    renderCanvas();
+    const dataUrl = elements.mainCanvas.toDataURL('image/png', 1.0);
+    triggerDownload(dataUrl, filename);
+    showToast(`Saved snapshot: ${filename}`);
   }
 
   function updateQueueUI() {
     const count = state.photos.length;
-    elements.queueCount.textContent = `${count} photo${count !== 1 ? 's' : ''}`;
+    elements.queueCount.textContent = `${count} item${count !== 1 ? 's' : ''}`;
+    const activeItem = getActivePhoto();
     
     if (count > 0) {
       elements.queueContainer.classList.add('has-items');
@@ -1085,6 +1451,15 @@
       elements.batchExportBtn.disabled = true;
       if (elements.copyClipboardBtn) elements.copyClipboardBtn.disabled = true;
       state.activePhotoIndex = -1;
+      stopVideoPreviewLoop();
+      updateVideoPlayerUI(null);
+    }
+
+    if (elements.downloadCurrentBtn) {
+      const btnText = elements.downloadCurrentBtn.querySelector('span');
+      if (btnText) {
+        btnText.textContent = (activeItem && activeItem.mediaType === 'video') ? 'Download Video' : 'Download Photo';
+      }
     }
 
     elements.queueList.innerHTML = '';
@@ -1092,9 +1467,11 @@
       const item = document.createElement('div');
       item.className = `queue-thumb-item ${index === state.activePhotoIndex ? 'active' : ''}`;
       item.title = `${photo.name} (#${formatSno(state.watermarkStartSno + index)})`;
+      const badgeHtml = photo.badgeTag ? `<span class="queue-thumb-badge">${photo.badgeTag}</span>` : '';
       item.innerHTML = `
         <img src="${photo.img.src}" class="queue-thumb-img" alt="${photo.name}">
-        <button type="button" class="queue-thumb-del" title="Remove Photo">&times;</button>
+        ${badgeHtml}
+        <button type="button" class="queue-thumb-del" title="Remove Item">&times;</button>
       `;
 
       item.querySelector('img').addEventListener('click', () => {
@@ -1111,27 +1488,59 @@
   }
 
   function setActivePhoto(index) {
+    // Pause any previously playing video when switching
+    const prev = getActivePhoto();
+    if (prev && prev.mediaType === 'video' && prev.video && index !== state.activePhotoIndex) {
+      prev.video.pause();
+    }
+    stopVideoPreviewLoop();
+
     if (index >= 0 && index < state.photos.length) {
       state.activePhotoIndex = index;
       const photo = state.photos[index];
       syncControlsToPhoto(photo);
       updateQueueUI();
       updateWatermarkPreviewUI();
+      updateVideoPlayerUI(photo);
       renderCanvas();
+
+      if (photo.mediaType === 'video' && photo.video) {
+        photo.video.play().then(() => {
+          updateVideoPlayerUI(photo);
+          startVideoPreviewLoop();
+        }).catch(() => {
+          updateVideoPlayerUI(photo);
+        });
+      }
     }
   }
 
   function removePhotoFromQueue(index) {
+    const removed = state.photos[index];
+    if (removed) {
+      if (removed.video) {
+        removed.video.pause();
+        removed.video.removeAttribute('src');
+        removed.video.load();
+      }
+      if (removed.srcUrl && removed.srcUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(removed.srcUrl);
+      }
+    }
+
     state.photos.splice(index, 1);
     if (state.activePhotoIndex >= state.photos.length) {
       state.activePhotoIndex = state.photos.length - 1;
     }
+    stopVideoPreviewLoop();
     if (state.activePhotoIndex >= 0) {
-      syncControlsToPhoto(state.photos[state.activePhotoIndex]);
+      setActivePhoto(state.activePhotoIndex);
+    } else {
+      updateQueueUI();
+      updateWatermarkPreviewUI();
+      updateVideoPlayerUI(null);
+      renderCanvas();
     }
-    updateQueueUI();
-    updateWatermarkPreviewUI();
-    renderCanvas();
   }
 
   function getActivePhoto() {
@@ -1276,51 +1685,60 @@
       elements.zoomValue.textContent = `${Math.round(photo.scale * 100)}%`;
       renderCanvas();
       e.preventDefault();
+    } else if (e.code === 'Space' && photo.mediaType === 'video') {
+      toggleActiveVideoPlayback();
+      e.preventDefault();
     }
   }
 
   // --- Rendering Engine ---
-  function renderCanvas() {
-    const config = CONFIG.ratios[state.currentRatio] || CONFIG.ratios['4:5'];
-    const canvasWidth = config.width;
-    const canvasHeight = config.height;
+  let videoBlurCanvas = null;
 
-    ctx.clearRect(0, 0, canvasWidth, canvasHeight);
+  function renderItemToContext(targetCtx, mediaItem, watermarkCode, canvasWidth, canvasHeight, customSource = null) {
+    targetCtx.clearRect(0, 0, canvasWidth, canvasHeight);
 
-    const photo = getActivePhoto();
-    const activePhotoIndex = Math.max(0, state.activePhotoIndex);
-
-    if (photo && photo.img) {
-      drawPhotoLayer(ctx, photo, canvasWidth, canvasHeight);
+    if (mediaItem && (mediaItem.img || mediaItem.video)) {
+      drawPhotoLayer(targetCtx, mediaItem, canvasWidth, canvasHeight, customSource);
     } else {
-      ctx.fillStyle = '#12141c';
-      ctx.fillRect(0, 0, canvasWidth, canvasHeight);
+      targetCtx.fillStyle = '#12141c';
+      targetCtx.fillRect(0, 0, canvasWidth, canvasHeight);
     }
 
     // Overlay Layer
     if (state.showOverlay) {
-      drawOverlayLayer(ctx, canvasWidth, canvasHeight);
+      drawOverlayLayer(targetCtx, canvasWidth, canvasHeight);
     }
 
     // Caption Badge Layer
     if (state.enableCaption && state.captionText) {
-      drawCaptionBadgeLayer(ctx, canvasWidth, canvasHeight);
+      drawCaptionBadgeLayer(targetCtx, canvasWidth, canvasHeight);
     }
 
     // Bottom-Left Faint Serial Watermark
-    if (state.enableWatermark) {
-      const watermarkCode = getWatermarkCodeForIndex(activePhotoIndex);
-      drawWatermarkLayer(ctx, watermarkCode, canvasWidth, canvasHeight, state.watermarkOpacity);
+    if (state.enableWatermark && watermarkCode) {
+      drawWatermarkLayer(targetCtx, watermarkCode, canvasWidth, canvasHeight, state.watermarkOpacity);
     }
   }
 
+  function renderCanvas() {
+    const config = CONFIG.ratios[state.currentRatio] || CONFIG.ratios['4:5'];
+    const photo = getActivePhoto();
+    const activePhotoIndex = Math.max(0, state.activePhotoIndex);
+    const watermarkCode = state.enableWatermark ? getWatermarkCodeForIndex(activePhotoIndex) : '';
+    renderItemToContext(ctx, photo, watermarkCode, config.width, config.height);
+  }
+
   /**
-   * Draws the photo layer: supports Frosted Blur, Smart Dynamic Gradient, or Solid
+   * Draws the photo or video frame layer: supports Frosted Blur, Smart Dynamic Gradient, or Solid
    */
-  function drawPhotoLayer(targetCtx, photo, targetWidth, targetHeight) {
-    const img = photo.img;
-    const imgW = img.naturalWidth || img.width;
-    const imgH = img.naturalHeight || img.height;
+  function drawPhotoLayer(targetCtx, photo, targetWidth, targetHeight, customSource = null) {
+    const isVideo = photo.mediaType === 'video' && (customSource || photo.video);
+    const drawable = customSource || (isVideo ? photo.video : photo.img);
+    if (!drawable) return;
+
+    const imgW = isVideo ? (drawable.videoWidth || 1080) : (drawable.naturalWidth || drawable.width);
+    const imgH = isVideo ? (drawable.videoHeight || 1920) : (drawable.naturalHeight || drawable.height);
+    if (!imgW || !imgH) return;
 
     const bgType = photo.bgType || 'frosted';
 
@@ -1328,8 +1746,7 @@
     // STEP 1: BACKGROUND LAYER
     // ------------------------------------------------------------------------
     if (bgType === 'frosted') {
-      // Frosted Blur Extension
-      targetCtx.save();
+      // Frosted Blur Extension (uses downsampled blur helper for smooth 60fps video playback)
       const coverScale = Math.max(targetWidth / imgW, targetHeight / imgH) * 1.10;
       const bw = imgW * coverScale;
       const bh = imgH * coverScale;
@@ -1337,27 +1754,52 @@
       const by = (targetHeight - bh) / 2;
 
       const radius = photo.blurRadius || 45;
-      let filterString = `blur(${radius}px)`;
-
+      let styleFilter = '';
       switch (photo.frostedStyle) {
         case 'bright':
-          filterString += ' brightness(1.04) contrast(0.96)';
+          styleFilter = ' brightness(1.04) contrast(0.96)';
           break;
         case 'dark':
-          filterString += ' brightness(0.68) contrast(1.12)';
+          styleFilter = ' brightness(0.68) contrast(1.12)';
           break;
         case 'vibrant':
-          filterString += ' saturate(1.35) brightness(0.94)';
+          styleFilter = ' saturate(1.35) brightness(0.94)';
           break;
         case 'glass':
         default:
-          filterString += ' brightness(0.92) contrast(1.05)';
+          styleFilter = ' brightness(0.92) contrast(1.05)';
           break;
       }
 
-      targetCtx.filter = filterString;
-      targetCtx.drawImage(img, bx, by, bw, bh);
-      targetCtx.filter = 'none';
+      targetCtx.save();
+      if (isVideo) {
+        if (!videoBlurCanvas) {
+          videoBlurCanvas = document.createElement('canvas');
+        }
+        const scaleFactor = 0.25;
+        const smallW = Math.max(64, Math.round(targetWidth * scaleFactor));
+        const smallH = Math.max(64, Math.round(targetHeight * scaleFactor));
+        if (videoBlurCanvas.width !== smallW || videoBlurCanvas.height !== smallH) {
+          videoBlurCanvas.width = smallW;
+          videoBlurCanvas.height = smallH;
+        }
+        const vbCtx = videoBlurCanvas.getContext('2d');
+        vbCtx.clearRect(0, 0, smallW, smallH);
+        vbCtx.filter = `blur(${Math.max(4, Math.round(radius * scaleFactor))}px)${styleFilter}`;
+        vbCtx.drawImage(
+          drawable,
+          bx * scaleFactor,
+          by * scaleFactor,
+          bw * scaleFactor,
+          bh * scaleFactor
+        );
+        vbCtx.filter = 'none';
+        targetCtx.drawImage(videoBlurCanvas, 0, 0, targetWidth, targetHeight);
+      } else {
+        targetCtx.filter = `blur(${radius}px)${styleFilter}`;
+        targetCtx.drawImage(drawable, bx, by, bw, bh);
+        targetCtx.filter = 'none';
+      }
       targetCtx.restore();
 
       targetCtx.save();
@@ -1372,8 +1814,8 @@
       targetCtx.restore();
 
     } else if (bgType === 'gradient') {
-      // Smart Dynamic Gradient extracted from photo
-      drawSmartDynamicGradient(targetCtx, img, targetWidth, targetHeight);
+      // Smart Dynamic Gradient extracted from photo or video frame
+      drawSmartDynamicGradient(targetCtx, drawable, targetWidth, targetHeight);
     } else if (bgType === 'dark') {
       targetCtx.fillStyle = '#18181b';
       targetCtx.fillRect(0, 0, targetWidth, targetHeight);
@@ -1383,7 +1825,7 @@
     }
 
     // ------------------------------------------------------------------------
-    // STEP 2: FOREGROUND PHOTO LAYER
+    // STEP 2: FOREGROUND MEDIA LAYER (ZERO CROP BY DEFAULT)
     // ------------------------------------------------------------------------
     targetCtx.save();
 
@@ -1421,7 +1863,7 @@
       targetCtx.shadowBlur = 14;
     }
 
-    targetCtx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+    targetCtx.drawImage(drawable, -drawW / 2, -drawH / 2, drawW, drawH);
     targetCtx.restore();
   }
 
@@ -1605,16 +2047,168 @@
     }
   }
 
-  function downloadCurrentPhoto() {
-    const photo = getActivePhoto();
-    if (!photo) return;
+  function pickSupportedVideoRecorderMime() {
+    if (typeof MediaRecorder === 'undefined') return null;
+    const candidates = [
+      { mime: 'video/mp4;codecs=avc1,mp4a.40.2', ext: 'mp4' },
+      { mime: 'video/mp4', ext: 'mp4' },
+      { mime: 'video/webm;codecs=vp9,opus', ext: 'webm' },
+      { mime: 'video/webm;codecs=vp8,opus', ext: 'webm' },
+      { mime: 'video/webm', ext: 'webm' }
+    ];
+    for (const c of candidates) {
+      if (MediaRecorder.isTypeSupported(c.mime)) {
+        return c;
+      }
+    }
+    return { mime: '', ext: 'webm' };
+  }
+
+  async function exportVideoToBlob(mediaItem, watermarkCode, config, onProgress) {
+    const recChoice = pickSupportedVideoRecorderMime();
+    if (!recChoice) {
+      throw new Error('Video recording is not supported in this browser.');
+    }
+
+    const exportCanvas = document.createElement('canvas');
+    exportCanvas.width = config.width;
+    exportCanvas.height = config.height;
+    const expCtx = exportCanvas.getContext('2d');
+
+    const expVideo = document.createElement('video');
+    expVideo.src = mediaItem.srcUrl;
+    expVideo.loop = false;
+    expVideo.muted = false;
+    expVideo.playsInline = true;
+    expVideo.crossOrigin = 'anonymous';
+
+    await new Promise((resolve, reject) => {
+      expVideo.onloadeddata = () => resolve();
+      expVideo.onerror = () => reject(new Error('Failed to load video for export'));
+      expVideo.load();
+    });
+
+    const canvasStream = exportCanvas.captureStream(30);
+    const tracks = [...canvasStream.getVideoTracks()];
+
+    let audioCtx = null;
+    try {
+      const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+      if (AudioContextCtor) {
+        audioCtx = new AudioContextCtor();
+        const source = audioCtx.createMediaElementSource(expVideo);
+        const dest = audioCtx.createMediaStreamDestination();
+        source.connect(dest);
+        dest.stream.getAudioTracks().forEach(t => tracks.push(t));
+      }
+    } catch (audioErr) {
+      console.warn('Video audio capture unavailable:', audioErr);
+    }
+
+    const combinedStream = new MediaStream(tracks);
+    const recOptions = { videoBitsPerSecond: 6000000 };
+    if (recChoice.mime) recOptions.mimeType = recChoice.mime;
+
+    const recorder = new MediaRecorder(combinedStream, recOptions);
+    const chunks = [];
+    recorder.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) chunks.push(e.data);
+    };
+
+    const finishedPromise = new Promise((resolve) => {
+      recorder.onstop = () => {
+        if (audioCtx) {
+          audioCtx.close().catch(() => {});
+        }
+        const finalType = recChoice.mime || 'video/webm';
+        resolve({
+          blob: new Blob(chunks, { type: finalType }),
+          ext: recChoice.ext
+        });
+      };
+    });
+
+    expVideo.currentTime = 0;
+    renderItemToContext(expCtx, mediaItem, watermarkCode, config.width, config.height, expVideo);
+
+    recorder.start(250);
+    let drawRaf = null;
+    const renderLoop = () => {
+      if (!expVideo.paused && !expVideo.ended) {
+        renderItemToContext(expCtx, mediaItem, watermarkCode, config.width, config.height, expVideo);
+        if (onProgress && expVideo.duration > 0) {
+          onProgress(expVideo.currentTime / expVideo.duration, expVideo.currentTime, expVideo.duration);
+        }
+        drawRaf = requestAnimationFrame(renderLoop);
+      }
+    };
+
+    expVideo.onended = () => {
+      if (drawRaf) cancelAnimationFrame(drawRaf);
+      renderItemToContext(expCtx, mediaItem, watermarkCode, config.width, config.height, expVideo);
+      if (recorder.state !== 'inactive') {
+        recorder.stop();
+      }
+    };
+
+    await expVideo.play();
+    drawRaf = requestAnimationFrame(renderLoop);
+
+    const result = await finishedPromise;
+    expVideo.removeAttribute('src');
+    expVideo.load();
+    return result;
+  }
+
+  async function downloadCurrentPhoto() {
+    const media = getActivePhoto();
+    if (!media) return;
+
+    const config = CONFIG.ratios[state.currentRatio] || CONFIG.ratios['4:5'];
+    const ratioTag = state.currentRatio.replace(':', 'x');
+    const activeIdx = Math.max(0, state.activePhotoIndex);
+    const watermarkCode = state.enableWatermark ? getWatermarkCodeForIndex(activeIdx) : '';
+    const watermarkTag = watermarkCode ? `_${watermarkCode}` : '';
+
+    if (media.mediaType === 'video') {
+      // Pause live preview during export so resources focus on recording
+      if (media.video && !media.video.paused) {
+        media.video.pause();
+        stopVideoPreviewLoop();
+        updateVideoPlayerUI(media);
+      }
+
+      elements.progressDialog.showModal();
+      elements.progressBarFill.style.width = '0%';
+      elements.progressStatusText.textContent = `Rendering video: ${media.name}...`;
+
+      try {
+        const { blob, ext } = await exportVideoToBlob(
+          media,
+          watermarkCode,
+          config,
+          (ratioDone, currSec, totalSec) => {
+            const pct = Math.min(99, Math.round(ratioDone * 100));
+            elements.progressBarFill.style.width = `${pct}%`;
+            elements.progressStatusText.textContent = `Recording video (${pct}%): ${formatDuration(currSec)} / ${formatDuration(totalSec)}`;
+          }
+        );
+        elements.progressBarFill.style.width = '100%';
+        const filename = `${media.name}_${ratioTag}${watermarkTag}.${ext}`;
+        triggerBlobDownload(blob, filename);
+        elements.progressDialog.close();
+        showToast(`Downloaded Video: ${filename}`);
+      } catch (err) {
+        console.error(err);
+        elements.progressDialog.close();
+        showToast(`Video export failed: ${err.message}`);
+      }
+      return;
+    }
 
     const mime = getMimeType();
     const ext = getFileExtension();
-    const ratioTag = state.currentRatio.replace(':', 'x');
-    const activePhotoIndex = Math.max(0, state.activePhotoIndex);
-    const watermarkTag = state.enableWatermark ? `_${getWatermarkCodeForIndex(activePhotoIndex)}` : '';
-    const filename = `${photo.name}_${ratioTag}${watermarkTag}.${ext}`;
+    const filename = `${media.name}_${ratioTag}${watermarkTag}.${ext}`;
 
     const dataUrl = elements.mainCanvas.toDataURL(mime, 0.95);
     triggerDownload(dataUrl, filename);
@@ -1636,9 +2230,16 @@
     setTimeout(() => URL.revokeObjectURL(url), 10000);
   }
 
-  // --- Batch Export All Photos (ZIP or Direct) ---
+  // --- Batch Export All Photos & Videos (ZIP or Direct) ---
   async function batchExportAll() {
     if (state.photos.length === 0) return;
+
+    const activePrev = getActivePhoto();
+    if (activePrev && activePrev.mediaType === 'video' && activePrev.video && !activePrev.video.paused) {
+      activePrev.video.pause();
+      stopVideoPreviewLoop();
+      updateVideoPlayerUI(activePrev);
+    }
 
     const config = CONFIG.ratios[state.currentRatio] || CONFIG.ratios['4:5'];
     const mime = getMimeType();
@@ -1660,56 +2261,66 @@
     }
 
     for (let i = 0; i < total; i++) {
-      const p = state.photos[i];
-      const progress = Math.round(((i + 1) / total) * 100);
-      elements.progressBarFill.style.width = `${progress}%`;
-      elements.progressStatusText.textContent = `Processing ${i + 1} of ${total}: ${p.name}...`;
+      const item = state.photos[i];
+      const basePct = (i / total) * 100;
+      elements.progressBarFill.style.width = `${Math.round(basePct)}%`;
+      elements.progressStatusText.textContent = `Processing ${i + 1} of ${total}: ${item.name}...`;
 
-      offCtx.clearRect(0, 0, config.width, config.height);
-      drawPhotoLayer(offCtx, p, config.width, config.height);
+      const watermarkCode = state.enableWatermark ? getWatermarkCodeForIndex(i) : '';
+      const watermarkTag = watermarkCode ? `_${watermarkCode}` : '';
 
-      if (state.showOverlay) {
-        drawOverlayLayer(offCtx, config.width, config.height);
-      }
-
-      if (state.enableCaption && state.captionText) {
-        drawCaptionBadgeLayer(offCtx, config.width, config.height);
-      }
-
-      // Auto-incremented serial watermark for each photo in the batch
-      const watermarkCode = getWatermarkCodeForIndex(i);
-      if (state.enableWatermark) {
-        drawWatermarkLayer(offCtx, watermarkCode, config.width, config.height, state.watermarkOpacity);
-      }
-
-      const watermarkTag = state.enableWatermark ? `_${watermarkCode}` : '';
-      const filename = `${p.name}_${ratioTag}${watermarkTag}.${ext}`;
-
-      if (isZipMode) {
-        // Add to ZIP archive as blob/base64
-        const dataUrl = offscreen.toDataURL(mime, 0.95);
-        const base64Data = dataUrl.split(',')[1];
-        zip.file(filename, base64Data, { base64: true });
+      if (item.mediaType === 'video') {
+        try {
+          const { blob, ext: vidExt } = await exportVideoToBlob(
+            item,
+            watermarkCode,
+            config,
+            (vidPct) => {
+              const overall = Math.round(((i + vidPct) / total) * 100);
+              elements.progressBarFill.style.width = `${overall}%`;
+              elements.progressStatusText.textContent = `Recording video ${i + 1}/${total} (${Math.round(vidPct * 100)}%): ${item.name}`;
+            }
+          );
+          const vidFilename = `${item.name}_${ratioTag}${watermarkTag}.${vidExt}`;
+          if (isZipMode) {
+            zip.file(vidFilename, blob);
+          } else {
+            triggerBlobDownload(blob, vidFilename);
+            await new Promise(resolve => setTimeout(resolve, 350));
+          }
+        } catch (vidErr) {
+          console.error('Batch video error:', vidErr);
+          showToast(`Skipped video ${item.name}: ${vidErr.message}`);
+        }
       } else {
-        // Direct sequential download
-        const dataUrl = offscreen.toDataURL(mime, 0.95);
-        triggerDownload(dataUrl, filename);
-        await new Promise(resolve => setTimeout(resolve, 350));
+        renderItemToContext(offCtx, item, watermarkCode, config.width, config.height);
+        const imgFilename = `${item.name}_${ratioTag}${watermarkTag}.${ext}`;
+
+        if (isZipMode) {
+          const dataUrl = offscreen.toDataURL(mime, 0.95);
+          const base64Data = dataUrl.split(',')[1];
+          zip.file(imgFilename, base64Data, { base64: true });
+        } else {
+          const dataUrl = offscreen.toDataURL(mime, 0.95);
+          triggerDownload(dataUrl, imgFilename);
+          await new Promise(resolve => setTimeout(resolve, 350));
+        }
       }
+      elements.progressBarFill.style.width = `${Math.round(((i + 1) / total) * 100)}%`;
     }
 
     if (isZipMode) {
       elements.progressStatusText.textContent = 'Compressing into ZIP bundle...';
       const zipBlob = await zip.generateAsync({ type: 'blob' });
       const dateStr = state.watermarkDate || getTodayDDMMYY();
-      const zipFilename = `SuperWomen_Photos_${ratioTag}_${dateStr}.zip`;
+      const zipFilename = `SuperWomen_Media_${ratioTag}_${dateStr}.zip`;
       triggerBlobDownload(zipBlob, zipFilename);
     }
 
-    elements.progressStatusText.textContent = 'All photos exported successfully!';
+    elements.progressStatusText.textContent = 'All items exported successfully!';
     setTimeout(() => {
       elements.progressDialog.close();
-      showToast(isZipMode ? `Exported all ${total} photos in a single ZIP!` : `Exported all ${total} photos!`);
+      showToast(isZipMode ? `Exported all ${total} items in a single ZIP!` : `Exported all ${total} items!`);
     }, 600);
   }
 

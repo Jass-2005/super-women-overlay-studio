@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="Apply 4:5, 9:16, 1:1, and 16:9 overlays to your photos with precision fit, zero image cropping, frosted blur extension, custom overlays, serial watermarks, and batch export.">
-  <title>Photo Overlay Studio | Pro Campaign Edition</title>
-  <link rel="stylesheet" href="style.css?v=3.0">
+  <meta name="description" content="Apply 4:5, 9:16, 1:1, and 16:9 overlays to all photos (including HEIC/HEIF) and videos with zero cropping, frosted blur extension, custom overlays, serial watermarks, and batch export.">
+  <title>Photo &amp; Video Overlay Studio | Pro Campaign Edition</title>
+  <link rel="stylesheet" href="style.css?v=4.0">
 </head>
 <body>
   <!-- Header Bar -->
@@ -19,8 +19,8 @@
         </svg>
       </div>
       <div>
-        <h1 class="app-title">Photo Overlay Studio</h1>
-        <p class="app-subtitle">Campaign Overlay Engine &bull; Multi-Ratio Precision Studio</p>
+        <h1 class="app-title">Photo &amp; Video Overlay Studio</h1>
+        <p class="app-subtitle">Campaign Overlay Engine &bull; Photos, HEIC &amp; Videos (Zero Crop)</p>
       </div>
     </div>
     
@@ -107,27 +107,27 @@
         </fieldset>
       </section>
 
-      <!-- 2. Image Upload Area -->
+      <!-- 2. Media Upload Area (All Images + HEIC + Videos) -->
       <section class="control-card">
         <div class="card-header-flex">
-          <h2 class="card-title">2. Add Photos</h2>
-          <span class="queue-counter" id="queueCount">0 photos</span>
+          <h2 class="card-title">2. Add Photos &amp; Videos</h2>
+          <span class="queue-counter" id="queueCount">0 items</span>
         </div>
 
-        <input type="file" id="fileInput" accept="image/jpeg,image/png,image/webp,image/avif,image/bmp" multiple style="display:none;" aria-hidden="true">
-        <div class="drop-zone" id="dropZone" tabindex="0" role="button" aria-label="Drop photos here or click to select">
+        <input type="file" id="fileInput" accept="image/*,video/*,.heic,.heif,.mkv,.avi,.mov,.mp4,.webm,.m4v,.3gp,.wmv,.flv,.tiff,.tif" multiple style="display:none;" aria-hidden="true">
+        <div class="drop-zone" id="dropZone" tabindex="0" role="button" aria-label="Drop photos, HEIC, or videos here or click to select">
           <svg class="upload-icon" width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
             <path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/>
             <path d="M12 12v9"/>
             <path d="m16 16-4-4-4 4"/>
           </svg>
-          <p class="drop-primary-text">Click or Drag &amp; Drop Photos</p>
-          <p class="drop-secondary-text">Supports multiple JPG, PNG, WEBP files</p>
-          <button type="button" class="btn btn-secondary btn-sm" id="selectFilesBtn">Browse Photos</button>
+          <p class="drop-primary-text">Click or Drag &amp; Drop Media</p>
+          <p class="drop-secondary-text">All Photos (JPG, PNG, HEIC/iPhone, WEBP, TIFF) &amp; Videos (MP4, MOV, MKV, WEBM)</p>
+          <button type="button" class="btn btn-secondary btn-sm" id="selectFilesBtn">Browse Media</button>
         </div>
 
         <!-- Thumbnails Queue -->
-        <div class="queue-container" id="queueContainer" aria-label="Uploaded Photos Queue">
+        <div class="queue-container" id="queueContainer" aria-label="Uploaded Media Queue">
           <div class="queue-list" id="queueList" role="list"></div>
         </div>
       </section>
@@ -428,11 +428,20 @@
               <circle cx="8.5" cy="8.5" r="1.5"/>
               <polyline points="21 15 16 10 5 21"/>
             </svg>
-            <h3>No Photo Selected</h3>
-            <p>Upload a photo or drag &amp; drop an image here to apply the overlay and watermark</p>
-            <button type="button" class="btn btn-secondary" id="emptySelectBtn">Browse Photo</button>
+            <h3>No Media Selected</h3>
+            <p>Drop any photo (including iPhone HEIC) or any video / reel here to apply the overlay &amp; watermark</p>
+            <button type="button" class="btn btn-secondary" id="emptySelectBtn">Browse Media</button>
           </div>
         </figure>
+      </div>
+
+      <!-- Video Playback Control Bar (Shown only when active item is a video) -->
+      <div class="video-player-bar" id="videoPlayerBar" style="display: none;" role="region" aria-label="Video Playback Controls">
+        <button type="button" class="btn btn-primary btn-sm" id="videoPlayPauseBtn" title="Play / Pause Video">▶ Play</button>
+        <input type="range" id="videoSeekSlider" class="form-range video-seek-slider" min="0" max="100" step="0.1" value="0" aria-label="Seek video timeline">
+        <span class="video-time-display" id="videoTimeDisplay">0:00 / 0:00</span>
+        <button type="button" class="btn btn-outline btn-sm" id="videoMuteBtn" title="Mute / Unmute Preview Audio">🔇 Muted</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="videoSnapshotBtn" title="Download current video frame as PNG image">📷 Snapshot Frame</button>
       </div>
 
       <!-- Live Notification Banner -->
@@ -490,11 +499,13 @@
     </div>
   </dialog>
 
+  <!-- HEIC/HEIF Decoder fallback for offline/static browser support -->
+  <script src="heic2any.min.js?v=4.0"></script>
   <!-- JSZip for single-click ZIP bundle downloads -->
-  <script src="jszip.min.js?v=3.0"></script>
+  <script src="jszip.min.js?v=4.0"></script>
   <!-- Overlay Data Script -->
-  <script src="overlay_data.js?v=3.0"></script>
+  <script src="overlay_data.js?v=4.0"></script>
   <!-- Application Logic -->
-  <script src="app.js?v=3.0"></script>
+  <script src="app.js?v=4.0"></script>
 </body>
 </html>
