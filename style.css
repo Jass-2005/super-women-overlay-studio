@@ -865,29 +865,32 @@ body {
   max-height: 80vh;
 }
 
-/* Aspect ratio specific constraints */
+/* Aspect ratio specific constraints.
+   Width is derived from the available height but never exceeds the
+   container, and aspect-ratio derives the height — so the canvas is never
+   stretched/distorted on narrow screens (previously a fixed vh height
+   broke the ratio once the viewport was narrower than the canvas). */
 .canvas-wrapper.ratio-4-5 {
   aspect-ratio: 4 / 5;
-  width: auto;
-  height: 75vh;
+  width: min(100%, calc(75vh * 4 / 5));
+  height: auto;
 }
 
 .canvas-wrapper.ratio-9-16 {
   aspect-ratio: 9 / 16;
-  width: auto;
-  height: 82vh;
+  width: min(100%, calc(80vh * 9 / 16));
+  height: auto;
 }
 
 .canvas-wrapper.ratio-1-1 {
   aspect-ratio: 1 / 1;
-  width: auto;
-  height: 75vh;
+  width: min(100%, 75vh);
+  height: auto;
 }
 
 .canvas-wrapper.ratio-16-9 {
   aspect-ratio: 16 / 9;
-  width: 75vw;
-  max-width: 880px;
+  width: min(100%, 960px, calc(75vh * 16 / 9));
   height: auto;
 }
 
@@ -897,6 +900,7 @@ body {
   display: block;
   cursor: grab;
   user-select: none;
+  touch-action: none; /* we handle drag + pinch ourselves */
 }
 
 #mainCanvas.is-dragging {
@@ -1114,4 +1118,20 @@ body {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* Apply-to-all framing button */
+#applyFramingAllBtn {
+  width: 100%;
+  margin-top: var(--space-8);
+}
+
+/* Keyboard focus ring for queue thumbnails */
+.queue-thumb-item:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
+.queue-thumb-del:hover {
+  background: rgba(220, 38, 38, 0.9);
 }

@@ -35,7 +35,22 @@ except Exception:
     FFMPEG_AVAILABLE = False
 
 PORT = int(os.environ.get("PORT", "8080"))
+# Bind to localhost only by default. The project folder also holds private
+# documents, so it must not be reachable from the LAN unless you opt in with
+# HOST=0.0.0.0 (e.g. to open the studio from a phone on the same Wi-Fi).
+HOST = os.environ.get("HOST", "127.0.0.1")
 ROOT_DIR = Path(__file__).parent.resolve()
+
+# Only these app files are served — nothing else in the folder (PDFs, ZIPs,
+# WhatsApp exports, source .py files) is ever exposed over HTTP.
+STATIC_ALLOWLIST = {
+    "index.html", "app.js", "style.css", "overlay_data.js",
+    "jszip.min.js", "heic2any.min.js",
+    "rajasansi-superwomen-overlay-4x5.png", "rajasansi-superwomen-overlay-9x16.png",
+    "Ubuntu-Regular.ttf", "Ubuntu-Bold.ttf",
+}
+
+MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "2048")) * 1024 * 1024
 
 
 class StudioRequestHandler(SimpleHTTPRequestHandler):
@@ -49,6 +64,21 @@ class StudioRequestHandler(SimpleHTTPRequestHandler):
         self.send_header("Expires", "0")
         super().end_headers()
 
+    def log_message(self, format, *args):
+        # Keep the console readable: only log API calls and errors
+        try:
+            msg = format % args
+        except Exception:
+            msg = format
+        if "/api/" in msg or " 4" in msg or " 5" in msg:
+            sys.stderr.write(f"[{self.log_date_time_string()}] {msg}\n")
+
+    def _is_allowed_static(self, url_path: str) -> bool:
+        rel = urllib.parse.unquote(url_path).lstrip("/")
+        if rel == "":
+            return True  # "/" -> index.html
+        return rel in STATIC_ALLOWLIST
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/api/health":
@@ -58,7 +88,26 @@ class StudioRequestHandler(SimpleHTTPRequestHandler):
                 "ffmpeg": FFMPEG_AVAILABLE,
             })
             return
+        if parsed.path == "/favicon.ico":
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.end_headers()
+            return
+        if not self._is_allowed_static(parsed.path):
+            self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+            return
         super().do_GET()
+
+    def do_HEAD(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if not self._is_allowed_static(parsed.path):
+            self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+            return
+        super().do_HEAD()
+
+    def list_directory(self, path):
+        # Never expose directory listings
+        self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+        return None
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -75,10 +124,24 @@ class StudioRequestHandler(SimpleHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND, "Unknown API endpoint")
 
     def _read_request_body(self) -> bytes:
-        length = int(self.headers.get("Content-Length", "0"))
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise ValueError("Invalid Content-Length header")
         if length <= 0:
             return b""
-        return self.rfile.read(length)
+        if length > MAX_UPLOAD_BYTES:
+            raise ValueError(f"Upload too large ({length // (1024 * 1024)} MB)")
+        # rfile.read may return fewer bytes than asked; loop until complete
+        chunks = []
+        remaining = length
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
 
     def _send_json(self, payload: dict, status: int = 200):
         body = json.dumps(payload).encode("utf-8")
@@ -95,8 +158,11 @@ class StudioRequestHandler(SimpleHTTPRequestHandler):
                 self._send_json({"error": "Empty request body"}, 400)
                 return
 
-            with Image.open(io.BytesIO(raw_bytes)) as img:
-                img = ImageOps.exif_transpose(img)
+            with Image.open(io.BytesIO(raw_bytes)) as src:
+                img = ImageOps.exif_transpose(src)
+                if img.mode in ("I;16", "I;16B", "I;16L", "I", "F"):
+                    # 16-bit / float TIFFs: scale down to 8-bit before saving
+                    img = img.convert("I").point(lambda v: v * (1 / 256.0)).convert("L")
                 has_alpha = img.mode in ("RGBA", "LA", "PA") or (
                     img.mode == "P" and "transparency" in img.info
                 )
@@ -122,7 +188,10 @@ class StudioRequestHandler(SimpleHTTPRequestHandler):
             self._send_json({"error": "FFmpeg is not available on server"}, 501)
             return
 
-        suffix = Path(filename).suffix or ".mp4"
+        # Only keep a plain extension from the client-supplied name
+        suffix = Path(filename).suffix.lower()
+        if not suffix or len(suffix) > 6 or not suffix[1:].isalnum():
+            suffix = ".bin"
         in_path = None
         out_path = None
         try:
@@ -142,6 +211,11 @@ class StudioRequestHandler(SimpleHTTPRequestHandler):
                 FFMPEG_EXE,
                 "-y",
                 "-i", in_path,
+                "-map", "0:v:0",
+                "-map", "0:a:0?",
+                # libx264 + yuv420p requires even dimensions (odd phone/screen
+                # recordings used to fail to transcode)
+                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
                 "-c:v", "libx264",
                 "-preset", "veryfast",
                 "-crf", "20",
@@ -181,8 +255,16 @@ class StudioRequestHandler(SimpleHTTPRequestHandler):
 
 def main():
     ThreadingHTTPServer.allow_reuse_address = True
-    server = ThreadingHTTPServer(("", PORT), StudioRequestHandler)
+    try:
+        server = ThreadingHTTPServer((HOST, PORT), StudioRequestHandler)
+    except OSError as exc:
+        print(f"Could not start server on {HOST}:{PORT} ({exc}).")
+        print("Is the studio already running? Close the other window or set PORT=8081.")
+        sys.exit(1)
+    server.daemon_threads = True
     print(f"Photo & Video Overlay Studio Server listening on http://localhost:{PORT}/")
+    if HOST not in ("127.0.0.1", "localhost"):
+        print(f"WARNING: bound to {HOST} - the studio is reachable from other devices on your network.")
     print(f"HEIC/HEIF Backend: {'ENABLED (pillow-heif)' if HEIF_AVAILABLE else 'Browser-only (heic2any)'}")
     print(f"Video Transcode Backend: {'ENABLED (FFmpeg)' if FFMPEG_AVAILABLE else 'Disabled'}")
     try:

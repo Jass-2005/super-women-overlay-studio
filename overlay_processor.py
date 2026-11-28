@@ -104,23 +104,50 @@ def build_watermark_layer(target_w: int, target_h: int, watermark_code: str, wat
     wm_layer = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
     if not watermark_code:
         return wm_layer
-    wm_draw = ImageDraw.Draw(wm_layer)
     alpha_int = int(255 * watermark_opacity)
     font_size = max(12, int(round(target_w * 0.0125)))
 
-    try:
-        font = ImageFont.truetype("consola.ttf", font_size)
-    except Exception:
-        try:
-            font = ImageFont.truetype("Ubuntu-Regular.ttf", font_size)
-        except Exception:
-            font = ImageFont.load_default()
+    font = _load_watermark_font(font_size)
 
     pos_x = int(round(target_w * 0.032))
     pos_y = target_h - int(round(target_h * 0.024))
-    wm_draw.text((pos_x + 1, pos_y + 1), watermark_code, font=font, fill=(0, 0, 0, int(alpha_int * 0.9)))
-    wm_draw.text((pos_x, pos_y), watermark_code, font=font, fill=(255, 255, 255, alpha_int))
+    # anchor="ls" = left/baseline, matching the web studio's canvas fillText
+    shadow = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
+    ImageDraw.Draw(shadow).text((pos_x + 1, pos_y + 1), watermark_code, font=font,
+                                fill=(0, 0, 0, int(alpha_int * 0.85)), anchor="ls")
+    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=1.5))
+    wm_layer = Image.alpha_composite(wm_layer, shadow)
+    ImageDraw.Draw(wm_layer).text((pos_x, pos_y), watermark_code, font=font,
+                                  fill=(255, 255, 255, alpha_int), anchor="ls")
     return wm_layer
+
+
+_FONT_CACHE = {}
+
+
+def _load_watermark_font(font_size: int):
+    if font_size in _FONT_CACHE:
+        return _FONT_CACHE[font_size]
+    candidates = [
+        "consola.ttf",                           # Windows monospace
+        "DejaVuSansMono.ttf",                    # Linux
+        "Menlo.ttc",                             # macOS
+        str(SCRIPT_DIR / "Ubuntu-Regular.ttf"),  # bundled fallback (works from any CWD)
+    ]
+    font = None
+    for name in candidates:
+        try:
+            font = ImageFont.truetype(name, font_size)
+            break
+        except Exception:
+            continue
+    if font is None:
+        try:
+            font = ImageFont.load_default(size=font_size)
+        except TypeError:  # older Pillow
+            font = ImageFont.load_default()
+    _FONT_CACHE[font_size] = font
+    return font
 
 
 def compose_rgba_frame(
@@ -142,15 +169,20 @@ def compose_rgba_frame(
 
     # 1. Background Fill (Frosted Blur, Smart Gradient, or Solid)
     if bg_mode == "frosted":
-        bg_scale = max(target_w / img_w, target_h / img_h) * 1.10
-        bg_w, bg_h = int(img_w * bg_scale), int(img_h * bg_scale)
+        # Blur at 1/4 resolution then upscale: visually identical for a heavy
+        # blur and ~16x faster (matters a lot for video frames).
+        f = 0.25
+        small_w, small_h = max(16, int(target_w * f)), max(16, int(target_h * f))
+        bg_scale = max(small_w / img_w, small_h / img_h) * 1.10
+        bg_w, bg_h = max(1, int(img_w * bg_scale)), max(1, int(img_h * bg_scale))
         bg_img = img.resize((bg_w, bg_h), Image.Resampling.BILINEAR)
 
-        bg_crop_x = (bg_w - target_w) // 2
-        bg_crop_y = (bg_h - target_h) // 2
-        bg_cropped = bg_img.crop((bg_crop_x, bg_crop_y, bg_crop_x + target_w, bg_crop_y + target_h))
+        bg_crop_x = (bg_w - small_w) // 2
+        bg_crop_y = (bg_h - small_h) // 2
+        bg_cropped = bg_img.crop((bg_crop_x, bg_crop_y, bg_crop_x + small_w, bg_crop_y + small_h))
 
-        blurred_bg = bg_cropped.filter(ImageFilter.GaussianBlur(radius=blur_radius))
+        blurred_small = bg_cropped.filter(ImageFilter.GaussianBlur(radius=max(1.0, blur_radius * f)))
+        blurred_bg = blurred_small.resize((target_w, target_h), Image.Resampling.BICUBIC)
 
         if frosted_style == "bright":
             blurred_bg = ImageEnhance.Brightness(blurred_bg).enhance(1.05)
@@ -170,28 +202,25 @@ def compose_rgba_frame(
 
         canvas.paste(blurred_bg, (0, 0))
     elif bg_mode == "gradient":
-        thumb = img.resize((1, 3), Image.Resampling.BILINEAR)
+        thumb = img.convert("RGB").resize((1, 3), Image.Resampling.BOX)
         top_c = thumb.getpixel((0, 0))[:3]
         mid_c = thumb.getpixel((0, 1))[:3]
         bot_c = thumb.getpixel((0, 2))[:3]
 
-        grad_img = Image.new("RGBA", (target_w, target_h))
-        draw = ImageDraw.Draw(grad_img)
-        for y in range(target_h):
-            t = y / target_h
-            if t < 0.5:
-                f = t / 0.5
-                r = int(top_c[0] * (1 - f) + mid_c[0] * f)
-                g = int(top_c[1] * (1 - f) + mid_c[1] * f)
-                b = int(top_c[2] * (1 - f) + mid_c[2] * f)
-            else:
-                f = (t - 0.5) / 0.5
-                r = int(mid_c[0] * (1 - f) + bot_c[0] * f)
-                g = int(mid_c[1] * (1 - f) + bot_c[1] * f)
-                b = int(mid_c[2] * (1 - f) + bot_c[2] * f)
-            draw.line([(0, y), (target_w, y)], fill=(r, g, b, 255))
+        # 3-stop vertical gradient via a bilinear stretch of a 1x3 strip
+        strip = Image.new("RGBA", (1, 3))
+        strip.putdata([(*top_c, 255), (*mid_c, 255), (*bot_c, 255)])
+        grad_img = strip.resize((1, target_h), Image.Resampling.BILINEAR).resize(
+            (target_w, target_h), Image.Resampling.NEAREST
+        )
+        # Same subtle dark wash the web studio applies
+        grad_img = Image.alpha_composite(grad_img, Image.new("RGBA", (target_w, target_h), (0, 0, 0, 64)))
         canvas.paste(grad_img, (0, 0))
-    else:
+    elif bg_mode == "white":
+        canvas.paste(Image.new("RGBA", (target_w, target_h), (255, 255, 255, 255)), (0, 0))
+    elif bg_mode == "transparent":
+        pass  # leave alpha = 0
+    else:  # "dark"
         canvas.paste(Image.new("RGBA", (target_w, target_h), (24, 24, 27, 255)), (0, 0))
 
     # 2. Sharp Foreground Layer (Zero Crop by default)
@@ -204,7 +233,7 @@ def compose_rgba_frame(
     else:  # contain
         scale = min(target_w / img_w, target_h / img_h)
 
-    new_w, new_h = int(img_w * scale), int(img_h * scale)
+    new_w, new_h = max(1, int(round(img_w * scale))), max(1, int(round(img_h * scale)))
     resized_photo = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
     offset_x = (target_w - new_w) // 2
     offset_y = (target_h - new_h) // 2
@@ -254,8 +283,14 @@ def process_image(
         )
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        if output_path.suffix.lower() in [".jpg", ".jpeg"]:
-            canvas.convert("RGB").save(output_path, "JPEG", quality=95)
+        suffix = output_path.suffix.lower()
+        if suffix in (".jpg", ".jpeg"):
+            # JPEG has no alpha: flatten transparent areas onto white (not black)
+            flat = Image.new("RGB", canvas.size, (255, 255, 255))
+            flat.paste(canvas, (0, 0), canvas)
+            flat.save(output_path, "JPEG", quality=95)
+        elif suffix == ".webp":
+            canvas.save(output_path, "WEBP", quality=92)
         else:
             canvas.save(output_path, "PNG")
 
@@ -293,12 +328,17 @@ def process_video(
         if not cap.isOpened():
             raise RuntimeError("Could not open video stream")
 
-        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        if not fps or fps != fps or fps <= 0 or fps > 240:  # 0 / NaN / bogus
+            fps = 30.0
         with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tf:
             tmp_raw_vid = tf.name
 
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
         writer = cv2.VideoWriter(tmp_raw_vid, fourcc, fps, (target_w, target_h))
+        if not writer.isOpened():
+            cap.release()
+            raise RuntimeError("Could not open temporary video writer")
         wm_layer = build_watermark_layer(target_w, target_h, watermark_code, watermark_opacity) if watermark_code else None
 
         frame_idx = 0
@@ -307,7 +347,7 @@ def process_video(
             if not ret:
                 break
             rgb_frame = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
-            pil_frame = Image.fromarray(rgb_frame, mode="RGB").convert("RGBA")
+            pil_frame = Image.fromarray(rgb_frame).convert("RGBA")
             composed = compose_rgba_frame(
                 img=pil_frame,
                 target_w=target_w,
@@ -348,13 +388,17 @@ def process_video(
             "-movflags", "+faststart",
             str(output_path),
         ]
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="replace")[-300:]
             raise RuntimeError(f"FFmpeg muxing error: {err}")
 
         print(f"[OK] Video ({frame_idx} frames) -> {output_path.name}")
         return True
+    except ImportError as e:
+        print(f"[ERROR] Video support needs extra packages (pip install opencv-python numpy imageio-ffmpeg): {e}",
+              file=sys.stderr)
+        return False
     except Exception as e:
         print(f"[ERROR] Failed video {input_path.name}: {e}", file=sys.stderr)
         return False
@@ -422,9 +466,21 @@ def main():
     )
     parser.add_argument(
         "--bg-mode",
-        choices=["frosted", "gradient", "dark"],
+        choices=["frosted", "gradient", "dark", "white", "transparent"],
         default="frosted",
-        help="Backdrop fill mode: 'frosted' (default), 'gradient' (smart photo gradient), or 'dark'"
+        help="Backdrop fill mode (default: frosted)"
+    )
+    parser.add_argument(
+        "--frosted-style",
+        choices=["glass", "bright", "dark", "vibrant"],
+        default="glass",
+        help="Frosted glass appearance (default: glass)"
+    )
+    parser.add_argument(
+        "--blur",
+        type=int,
+        default=45,
+        help="Frosted blur strength 10-90 (default: 45)"
     )
     parser.add_argument(
         "--framing",
@@ -432,84 +488,90 @@ def main():
         default="fit-width",
         help="Framing mode: 'fit-width' (default), 'contain', 'fit-height', 'cover'"
     )
+    parser.add_argument(
+        "--format",
+        choices=["png", "jpg", "webp"],
+        default="png",
+        help="Image output format (default: png). Videos are always MP4."
+    )
+    parser.add_argument(
+        "--watermark-opacity",
+        type=float,
+        default=0.45,
+        help="Watermark opacity 0.15-0.9 (default: 0.45)"
+    )
 
     args = parser.parse_args()
 
     input_path = Path(args.input)
     output_dir = Path(args.output)
     ratio_key = args.ratio
-    overlay_img = load_overlay(ratio_key, args.overlay)
+    try:
+        overlay_img = load_overlay(ratio_key, args.overlay)
+    except Exception as e:
+        print(f"[ERROR] Could not load overlay: {e}", file=sys.stderr)
+        sys.exit(1)
     date_str = args.date or get_today_ddmmyy()
+    blur = max(1, min(200, args.blur))
+    wm_opacity = max(0.0, min(1.0, args.watermark_opacity))
+    suffix = OVERLAY_MAP[ratio_key]["suffix"]
+    all_exts = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
 
     if input_path.is_file():
-        ext_lower = input_path.suffix.lower()
-        suffix = OVERLAY_MAP[ratio_key]["suffix"]
-        wm_code = None if args.no_watermark else generate_watermark_code(args.watermark_preset, date_str, args.start_sno, args.custom_prefix)
-        wm_tag = f"_{wm_code}" if wm_code else ""
-        if ext_lower in VIDEO_EXTENSIONS:
-            out_file = output_dir / f"{input_path.stem}_{suffix}{wm_tag}.mp4"
-            process_video(
-                input_path=input_path,
-                output_path=out_file,
-                ratio_key=ratio_key,
-                framing=args.framing,
-                bg_mode=args.bg_mode,
-                overlay_img=overlay_img,
-                watermark_code=wm_code
-            )
-        else:
-            out_file = output_dir / f"{input_path.stem}_{suffix}{wm_tag}.png"
-            process_image(
-                input_path=input_path,
-                output_path=out_file,
-                ratio_key=ratio_key,
-                framing=args.framing,
-                bg_mode=args.bg_mode,
-                overlay_img=overlay_img,
-                watermark_code=wm_code
-            )
+        files = [input_path]
     elif input_path.is_dir():
-        all_exts = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
-        files = sorted([p for p in input_path.iterdir() if p.suffix.lower() in all_exts])
+        files = sorted(
+            [p for p in input_path.iterdir() if p.is_file() and p.suffix.lower() in all_exts],
+            key=lambda p: p.name.lower(),
+        )
         if not files:
             print(f"No supported image or video files found in {input_path}")
             return
-        
-        print(f"Processing {len(files)} media files for {ratio_key} (watermark: {args.watermark_preset}, start SNO: {args.start_sno})...")
-        count = 0
-        suffix = OVERLAY_MAP[ratio_key]["suffix"]
-        for idx, f in enumerate(files):
-            current_sno = args.start_sno + idx
-            wm_code = None if args.no_watermark else generate_watermark_code(args.watermark_preset, date_str, current_sno, args.custom_prefix)
-            wm_tag = f"_{wm_code}" if wm_code else ""
-            is_vid = f.suffix.lower() in VIDEO_EXTENSIONS
-            out_file = output_dir / f"{f.stem}_{suffix}{wm_tag}.{'mp4' if is_vid else 'png'}"
-            ok = (
-                process_video(
-                    input_path=f,
-                    output_path=out_file,
-                    ratio_key=ratio_key,
-                    framing=args.framing,
-                    bg_mode=args.bg_mode,
-                    overlay_img=overlay_img,
-                    watermark_code=wm_code
-                )
-                if is_vid
-                else process_image(
-                    input_path=f,
-                    output_path=out_file,
-                    ratio_key=ratio_key,
-                    framing=args.framing,
-                    bg_mode=args.bg_mode,
-                    overlay_img=overlay_img,
-                    watermark_code=wm_code
-                )
-            )
-            if ok:
-                count += 1
-        print(f"\nDone! Successfully processed {count}/{len(files)} media files into: {output_dir.resolve()}")
     else:
         print(f"Input path not found: {input_path}", file=sys.stderr)
+        sys.exit(1)
+
+    if len(files) > 1:
+        print(f"Processing {len(files)} media files for {ratio_key} "
+              f"(watermark: {'off' if args.no_watermark else args.watermark_preset}, start SNO: {args.start_sno})...")
+
+    count = 0
+    used_names = set()
+    for idx, f in enumerate(files):
+        current_sno = args.start_sno + idx
+        wm_code = None if args.no_watermark else generate_watermark_code(
+            args.watermark_preset, date_str, current_sno, args.custom_prefix)
+        wm_tag = f"_{wm_code}" if wm_code else ""
+        is_vid = f.suffix.lower() in VIDEO_EXTENSIONS
+        ext = "mp4" if is_vid else args.format
+        out_name = f"{f.stem}_{suffix}{wm_tag}.{ext}"
+        # Avoid overwriting when two inputs share a stem (e.g. IMG_1.heic + IMG_1.jpg)
+        n = 2
+        while out_name.lower() in used_names:
+            out_name = f"{f.stem}_{suffix}{wm_tag} ({n}).{ext}"
+            n += 1
+        used_names.add(out_name.lower())
+        out_file = output_dir / out_name
+
+        common = dict(
+            input_path=f,
+            output_path=out_file,
+            ratio_key=ratio_key,
+            framing=args.framing,
+            bg_mode=args.bg_mode,
+            frosted_style=args.frosted_style,
+            blur_radius=blur,
+            overlay_img=overlay_img,
+            watermark_code=wm_code,
+            watermark_opacity=wm_opacity,
+        )
+        ok = process_video(**common) if is_vid else process_image(**common)
+        if ok:
+            count += 1
+
+    if len(files) > 1:
+        print(f"\nDone! Successfully processed {count}/{len(files)} media files into: {output_dir.resolve()}")
+    if count < len(files):
         sys.exit(1)
 
 

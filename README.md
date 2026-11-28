@@ -33,6 +33,19 @@ A high-performance photo overlay and campaign framing engine with dual 4:5 / 9:1
 
 ---
 
+7. **Quality-of-life**:
+   - Your settings (watermark preset, SNO, caption, overlay, export format, ratio, theme) are remembered between visits.
+   - Background & framing choices carry over to newly added photos; **Apply These Settings to All Items** copies them to the whole queue.
+   - Pinch-to-zoom on touch screens; keyboard: arrows move, `+`/`-` zoom, `PgUp`/`PgDn` switch photos, `Space` plays/pauses video.
+
+---
+
+## Server & Privacy
+
+`studio_server.py` only listens on `127.0.0.1` and only serves the studio's own files — other files in this folder (PDFs, ZIPs, WhatsApp exports) are never exposed. To open the studio from a phone on the same Wi-Fi, start it with `HOST=0.0.0.0` (PowerShell: `$env:HOST="0.0.0.0"; python studio_server.py`). Use `PORT=8081` if 8080 is busy.
+
+---
+
 ## How to Use the Web Studio
 
 1. Open **[http://localhost:8080/](http://localhost:8080/)** in your browser (or run `start_studio.bat`).
@@ -57,4 +70,9 @@ python overlay_processor.py --ratio 9:16 --input ./photos --watermark-preset sm_
 
 # Process with Samrala - Barjinder Lopon watermark into 1:1 Square
 python overlay_processor.py --ratio 1:1 --input ./photos --watermark-preset sl_bl --start-sno 1 --output ./processed_square
+
+# JPEG output, dark frosted glass, stronger blur, fainter watermark
+python overlay_processor.py --input ./photos --format jpg --frosted-style dark --blur 70 --watermark-opacity 0.3
 ```
+
+Other options: `--bg-mode frosted|gradient|dark|white|transparent`, `--framing fit-width|contain|fit-height|cover`, `--overlay path.png`, `--no-watermark`, `--date DDMMYY`. Video processing needs `pip install opencv-python numpy imageio-ffmpeg`.

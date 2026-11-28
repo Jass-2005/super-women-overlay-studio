@@ -77,8 +77,64 @@
         label: 'Custom'
       }
     },
-    storageKey: 'photo_studio_custom_overlays_v2'
+    storageKey: 'photo_studio_custom_overlays_v2',
+    settingsKey: 'photo_studio_settings_v1',
+    themeKey: 'photo_studio_theme',
+    minScale: 0.4,
+    maxScale: 2.5
   };
+
+  // Per-photo framing/background settings that new uploads inherit
+  const FRAMING_KEYS = ['bgType', 'framingMode', 'frostedStyle', 'blurRadius', 'edgeStyle'];
+  const DEFAULT_FRAMING = {
+    bgType: 'frosted',
+    framingMode: 'fit-width',
+    frostedStyle: 'glass',
+    blurRadius: 45,
+    edgeStyle: 'crisp'
+  };
+
+  // --- Small helpers ---
+  function clamp(v, min, max) {
+    return Math.min(max, Math.max(min, v));
+  }
+
+  // Strip characters that are illegal in Windows/macOS/Linux filenames
+  function sanitizeFilename(name) {
+    return String(name || '')
+      .replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 150) || 'media';
+  }
+
+  function makeUniqueName(filename, usedSet) {
+    if (!usedSet.has(filename.toLowerCase())) {
+      usedSet.add(filename.toLowerCase());
+      return filename;
+    }
+    const dot = filename.lastIndexOf('.');
+    const base = dot > 0 ? filename.slice(0, dot) : filename;
+    const ext = dot > 0 ? filename.slice(dot) : '';
+    let n = 2;
+    while (usedSet.has(`${base} (${n})${ext}`.toLowerCase())) n++;
+    const unique = `${base} (${n})${ext}`;
+    usedSet.add(unique.toLowerCase());
+    return unique;
+  }
+
+  function canvasToBlob(canvas, mime, quality) {
+    return new Promise((resolve, reject) => {
+      canvas.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error('Could not encode image'));
+      }, mime, quality);
+    });
+  }
+
+  function isRotatedSideways(photo) {
+    return photo && (photo.rotation === 90 || photo.rotation === 270);
+  }
 
   // --- State ---
   const state = {
@@ -111,9 +167,14 @@
     captionPosition: 'bottom-center',
     captionStyle: 'glass',
 
+    // Framing defaults applied to newly added media (last-used settings)
+    framingDefaults: Object.assign({}, DEFAULT_FRAMING),
+
     isDragging: false,
+    isExporting: false,
     dragStart: { x: 0, y: 0 },
     initialPan: { x: 0, y: 0 },
+    pinchStart: null,
     pendingNewOverlay: null,
     videoLoopId: null,
     backendCapabilities: {
@@ -237,17 +298,16 @@
 
   function getWatermarkCodeForIndex(index) {
     if (!state.enableWatermark) return '';
-    let prefix = 'YENOH-RS-SM';
-    if (state.watermarkPreset === 'sl_bl') {
-      prefix = 'YENOH-SL-BL';
-    } else if (state.watermarkPreset === 'pb_gen') {
-      prefix = 'YENOH-PB-GEN';
-    } else if (state.watermarkPreset === 'custom') {
-      prefix = state.customWatermarkPrefix || 'YENOH-CUSTOM';
+    let prefix;
+    if (state.watermarkPreset === 'custom') {
+      prefix = state.customWatermarkPrefix || CONFIG.watermarkPresets.custom.prefix;
+    } else {
+      const preset = CONFIG.watermarkPresets[state.watermarkPreset] || CONFIG.watermarkPresets.sm_superwoman;
+      prefix = preset.prefix;
     }
 
     const dateStr = state.watermarkDate || getTodayDDMMYY();
-    const currentSno = parseInt(state.watermarkStartSno || 1, 10) + index;
+    const currentSno = (parseInt(state.watermarkStartSno, 10) || 1) + index;
     return `${prefix}-${dateStr}-${formatSno(currentSno)}`;
   }
 
@@ -318,15 +378,109 @@
           src: o.src
         }));
       localStorage.setItem(CONFIG.storageKey, JSON.stringify(customOnly));
+      return true;
     } catch (e) {
       console.warn('Could not save custom overlays to localStorage:', e);
+      showToast('Overlay is active, but too large to remember after reload (browser storage full).');
+      return false;
     }
   }
 
+  // --- Settings persistence (watermark, caption, export, theme) ---
+  const PERSISTED_KEYS = [
+    'enableWatermark', 'watermarkPreset', 'customWatermarkPrefix', 'watermarkStartSno', 'watermarkOpacity',
+    'enableCaption', 'captionText', 'captionPosition', 'captionStyle',
+    'showOverlay', 'overlayOpacity', 'exportFormat', 'batchExportMode',
+    'currentRatio', 'activeOverlayId', 'framingDefaults'
+  ];
+
+  function loadSettings() {
+    try {
+      const raw = localStorage.getItem(CONFIG.settingsKey);
+      if (!raw) return;
+      const saved = JSON.parse(raw);
+      if (!saved || typeof saved !== 'object') return;
+      PERSISTED_KEYS.forEach(key => {
+        if (!(key in saved)) return;
+        if (key === 'activeOverlayId' || key === 'framingDefaults') {
+          state[key] = Object.assign({}, state[key], saved[key]);
+        } else if (key === 'currentRatio') {
+          if (CONFIG.ratios[saved[key]]) state.currentRatio = saved[key];
+        } else {
+          state[key] = saved[key];
+        }
+      });
+    } catch (e) {
+      console.warn('Could not read saved settings:', e);
+    }
+  }
+
+  let saveSettingsTimer = null;
+  function saveSettings() {
+    clearTimeout(saveSettingsTimer);
+    saveSettingsTimer = setTimeout(() => {
+      try {
+        const out = {};
+        PERSISTED_KEYS.forEach(key => { out[key] = state[key]; });
+        localStorage.setItem(CONFIG.settingsKey, JSON.stringify(out));
+      } catch (e) {
+        console.warn('Could not save settings:', e);
+      }
+    }, 250);
+  }
+
+  // Push loaded state into every form control so UI and state always agree
+  function syncGlobalControlsFromState() {
+    const setVal = (el, v) => { if (el) el.value = v; };
+    const setChk = (el, v) => { if (el) el.checked = !!v; };
+
+    elements.ratioInputs.forEach(input => { input.checked = input.value === state.currentRatio; });
+
+    setChk(elements.enableWatermarkCheck, state.enableWatermark);
+    setVal(elements.watermarkPresetSelect, state.watermarkPreset);
+    setVal(elements.customWatermarkInput, state.customWatermarkPrefix);
+    setVal(elements.watermarkDateInput, state.watermarkDate);
+    setVal(elements.watermarkStartSnoInput, state.watermarkStartSno);
+    const wmPct = Math.round(state.watermarkOpacity * 100);
+    setVal(elements.watermarkOpacitySlider, wmPct);
+    if (elements.watermarkOpacityValue) elements.watermarkOpacityValue.textContent = `${wmPct}%`;
+    if (elements.customWatermarkGroup) {
+      elements.customWatermarkGroup.style.display = state.watermarkPreset === 'custom' ? 'flex' : 'none';
+    }
+    toggleWatermarkFieldsUI();
+
+    setChk(elements.enableCaptionCheck, state.enableCaption);
+    setVal(elements.captionTextInput, state.captionText);
+    setVal(elements.captionPositionSelect, state.captionPosition);
+    setVal(elements.captionStyleSelect, state.captionStyle);
+    if (elements.captionFieldsGroup) {
+      elements.captionFieldsGroup.style.display = state.enableCaption ? 'flex' : 'none';
+    }
+
+    setChk(elements.showOverlayCheck, state.showOverlay);
+    const ovPct = Math.round(state.overlayOpacity * 100);
+    setVal(elements.overlayOpacitySlider, ovPct);
+    if (elements.opacityValue) elements.opacityValue.textContent = `${ovPct}%`;
+
+    setVal(elements.exportFormatSelect, state.exportFormat);
+    setVal(elements.batchDownloadModeSelect, state.batchExportMode);
+
+    syncFramingControls(state.framingDefaults);
+  }
+
+  function toggleWatermarkFieldsUI() {
+    const on = state.enableWatermark;
+    ['watermarkPresetGroup', 'watermarkConfigGrid'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.style.opacity = on ? '1' : '0.5';
+    });
+  }
+
   // --- Initialize Application ---
+  let backendReady = Promise.resolve();
   function init() {
     // Check if local smart media backend (studio_server.py) is active
-    fetch('/api/health', { cache: 'no-store' })
+    backendReady = fetch('/api/health', { cache: 'no-store' })
       .then(res => (res.ok ? res.json() : null))
       .then(data => {
         if (data && data.ok) {
@@ -340,10 +494,21 @@
       .catch(() => {
         // Static mode without Python backend; browser heic2any handles HEIC
       });
+    // Never let a hanging health check block file loading
+    backendReady = Promise.race([backendReady, new Promise(r => setTimeout(r, 1500))]);
 
-    // Populate date default
-    if (elements.watermarkDateInput) {
-      elements.watermarkDateInput.value = state.watermarkDate;
+    // Restore theme + saved settings, then reflect them in every control
+    try {
+      const savedTheme = localStorage.getItem(CONFIG.themeKey);
+      if (savedTheme === 'light' || savedTheme === 'dark') {
+        elements.html.setAttribute('data-theme', savedTheme);
+      }
+    } catch (e) { /* storage unavailable */ }
+    loadSettings();
+    try {
+      syncGlobalControlsFromState();
+    } catch (err) {
+      console.error('Error syncing controls:', err);
     }
 
     try {
@@ -381,6 +546,7 @@
         updateRatioUI();
         updateOverlaysUI();
         renderCanvas();
+        saveSettings();
       });
     });
 
@@ -463,20 +629,24 @@
       }
     });
 
-    ['dragleave'].forEach(eventName => {
-      if (elements.dropZone) {
-        elements.dropZone.addEventListener(eventName, (e) => {
-          e.preventDefault();
+    // dragleave fires when moving between child elements; only clear the
+    // highlight once the pointer has actually left the container.
+    if (elements.dropZone) {
+      elements.dropZone.addEventListener('dragleave', (e) => {
+        e.preventDefault();
+        if (!elements.dropZone.contains(e.relatedTarget)) {
           elements.dropZone.classList.remove('dragover');
-        });
-      }
-      if (elements.canvasViewport) {
-        elements.canvasViewport.addEventListener(eventName, (e) => {
-          e.preventDefault();
-          if (elements.canvasWrapper) elements.canvasWrapper.style.outline = 'none';
-        });
-      }
-    });
+        }
+      });
+    }
+    if (elements.canvasViewport) {
+      elements.canvasViewport.addEventListener('dragleave', (e) => {
+        e.preventDefault();
+        if (!elements.canvasViewport.contains(e.relatedTarget) && elements.canvasWrapper) {
+          elements.canvasWrapper.style.outline = 'none';
+        }
+      });
+    }
 
     // Handle Drop on DropZone, Canvas, Viewport, or entire window
     if (elements.dropZone) {
@@ -519,8 +689,10 @@
     if (elements.enableWatermarkCheck) {
       elements.enableWatermarkCheck.addEventListener('change', (e) => {
         state.enableWatermark = e.target.checked;
+        toggleWatermarkFieldsUI();
         updateWatermarkPreviewUI();
         renderCanvas();
+        saveSettings();
       });
     }
 
@@ -532,30 +704,49 @@
         }
         updateWatermarkPreviewUI();
         renderCanvas();
+        saveSettings();
       });
     }
 
     if (elements.customWatermarkInput) {
       elements.customWatermarkInput.addEventListener('input', (e) => {
-        state.customWatermarkPrefix = e.target.value.trim();
+        // Watermark ends up in filenames, so keep it filename-safe
+        state.customWatermarkPrefix = sanitizeFilename(e.target.value).replace(/\s+/g, '-').toUpperCase();
+        if (!e.target.value.trim()) state.customWatermarkPrefix = '';
         updateWatermarkPreviewUI();
         renderCanvas();
+        saveSettings();
       });
     }
 
     if (elements.watermarkDateInput) {
       elements.watermarkDateInput.addEventListener('input', (e) => {
-        state.watermarkDate = e.target.value.trim();
+        const cleaned = e.target.value.replace(/[^0-9A-Za-z-]/g, '');
+        if (cleaned !== e.target.value) e.target.value = cleaned;
+        state.watermarkDate = cleaned;
         updateWatermarkPreviewUI();
         renderCanvas();
+      });
+      elements.watermarkDateInput.addEventListener('blur', (e) => {
+        if (!e.target.value.trim()) {
+          state.watermarkDate = getTodayDDMMYY();
+          e.target.value = state.watermarkDate;
+          updateWatermarkPreviewUI();
+          renderCanvas();
+        }
       });
     }
 
     if (elements.watermarkStartSnoInput) {
       elements.watermarkStartSnoInput.addEventListener('input', (e) => {
-        state.watermarkStartSno = parseInt(e.target.value, 10) || 1;
+        state.watermarkStartSno = clamp(parseInt(e.target.value, 10) || 1, 1, 99999);
         updateWatermarkPreviewUI();
+        updateQueueUI();
         renderCanvas();
+        saveSettings();
+      });
+      elements.watermarkStartSnoInput.addEventListener('blur', (e) => {
+        e.target.value = state.watermarkStartSno;
       });
     }
 
@@ -566,16 +757,24 @@
           elements.watermarkOpacityValue.textContent = `${e.target.value}%`;
         }
         renderCanvas();
+        saveSettings();
       });
     }
 
     // --- Background & Framing Controls ---
+    // These apply to the active photo AND become the default for new uploads,
+    // so settings chosen before (or while) loading a batch are not lost.
+    function applyFramingSetting(key, value) {
+      state.framingDefaults[key] = value;
+      const photo = getActivePhoto();
+      if (photo) photo[key] = value;
+      saveSettings();
+    }
+
     if (elements.bgTypeSelect) {
       elements.bgTypeSelect.addEventListener('change', (e) => {
-        const photo = getActivePhoto();
-        if (!photo) return;
-        photo.bgType = e.target.value;
-        toggleBgOptionsUI(photo.bgType);
+        applyFramingSetting('bgType', e.target.value);
+        toggleBgOptionsUI(e.target.value);
         updateFitStatusBadge();
         renderCanvas();
       });
@@ -583,9 +782,7 @@
 
     if (elements.framingSelect) {
       elements.framingSelect.addEventListener('change', (e) => {
-        const photo = getActivePhoto();
-        if (!photo) return;
-        photo.framingMode = e.target.value;
+        applyFramingSetting('framingMode', e.target.value);
         updateFitStatusBadge();
         renderCanvas();
       });
@@ -593,29 +790,40 @@
 
     if (elements.frostedStyleSelect) {
       elements.frostedStyleSelect.addEventListener('change', (e) => {
-        const photo = getActivePhoto();
-        if (!photo) return;
-        photo.frostedStyle = e.target.value;
+        applyFramingSetting('frostedStyle', e.target.value);
         renderCanvas();
       });
     }
 
     if (elements.blurRadiusSlider) {
       elements.blurRadiusSlider.addEventListener('input', (e) => {
-        const photo = getActivePhoto();
-        if (!photo) return;
-        photo.blurRadius = parseInt(e.target.value, 10);
-        elements.blurRadiusValue.textContent = `${photo.blurRadius}px`;
-        renderCanvas();
+        const radius = parseInt(e.target.value, 10);
+        applyFramingSetting('blurRadius', radius);
+        elements.blurRadiusValue.textContent = `${radius}px`;
+        scheduleRender();
       });
     }
 
     if (elements.edgeStyleSelect) {
       elements.edgeStyleSelect.addEventListener('change', (e) => {
-        const photo = getActivePhoto();
-        if (!photo) return;
-        photo.edgeStyle = e.target.value;
+        applyFramingSetting('edgeStyle', e.target.value);
         renderCanvas();
+      });
+    }
+
+    const applyAllBtn = document.getElementById('applyFramingAllBtn');
+    if (applyAllBtn) {
+      applyAllBtn.addEventListener('click', () => {
+        const src = getActivePhoto() || state.framingDefaults;
+        if (state.photos.length === 0) {
+          showToast('Add some media first');
+          return;
+        }
+        state.photos.forEach(p => {
+          FRAMING_KEYS.forEach(k => { p[k] = src[k]; });
+        });
+        renderCanvas();
+        showToast(`Applied background & framing to all ${state.photos.length} items`);
       });
     }
 
@@ -627,6 +835,7 @@
           elements.captionFieldsGroup.style.display = state.enableCaption ? 'flex' : 'none';
         }
         renderCanvas();
+        saveSettings();
       });
     }
 
@@ -634,6 +843,7 @@
       elements.captionTextInput.addEventListener('input', (e) => {
         state.captionText = e.target.value;
         renderCanvas();
+        saveSettings();
       });
     }
 
@@ -641,6 +851,7 @@
       elements.captionPositionSelect.addEventListener('change', (e) => {
         state.captionPosition = e.target.value;
         renderCanvas();
+        saveSettings();
       });
     }
 
@@ -648,6 +859,7 @@
       elements.captionStyleSelect.addEventListener('change', (e) => {
         state.captionStyle = e.target.value;
         renderCanvas();
+        saveSettings();
       });
     }
 
@@ -656,10 +868,7 @@
       elements.zoomSlider.addEventListener('input', (e) => {
         const photo = getActivePhoto();
         if (!photo) return;
-        const zoom = parseInt(e.target.value, 10);
-        photo.scale = zoom / 100;
-        elements.zoomValue.textContent = `${zoom}%`;
-        renderCanvas();
+        setPhotoScale(photo, parseInt(e.target.value, 10) / 100);
       });
     }
 
@@ -668,7 +877,7 @@
         const photo = getActivePhoto();
         if (!photo) return;
         photo.panX = parseInt(e.target.value, 10);
-        renderCanvas();
+        scheduleRender();
       });
     }
 
@@ -677,7 +886,7 @@
         const photo = getActivePhoto();
         if (!photo) return;
         photo.panY = parseInt(e.target.value, 10);
-        renderCanvas();
+        scheduleRender();
       });
     }
 
@@ -716,6 +925,7 @@
       elements.showOverlayCheck.addEventListener('change', (e) => {
         state.showOverlay = e.target.checked;
         renderCanvas();
+        saveSettings();
       });
     }
 
@@ -724,6 +934,7 @@
         state.overlayOpacity = parseInt(e.target.value, 10) / 100;
         elements.opacityValue.textContent = `${e.target.value}%`;
         renderCanvas();
+        saveSettings();
       });
     }
 
@@ -732,6 +943,7 @@
         state.activeOverlayId[state.currentRatio] = e.target.value;
         updateOverlaysUI();
         renderCanvas();
+        saveSettings();
       });
     }
 
@@ -761,29 +973,36 @@
     elements.mainCanvas.addEventListener('touchstart', onPointerDown, { passive: false });
     window.addEventListener('touchmove', onPointerMove, { passive: false });
     window.addEventListener('touchend', onPointerUp);
+    window.addEventListener('touchcancel', onPointerUp);
+    window.addEventListener('blur', () => onPointerUp());
 
     elements.mainCanvas.addEventListener('wheel', (e) => {
       const photo = getActivePhoto();
       if (!photo) return;
       e.preventDefault();
       const delta = e.deltaY < 0 ? 0.05 : -0.05;
-      let newScale = Math.min(2.5, Math.max(0.4, photo.scale + delta));
-      photo.scale = newScale;
-      elements.zoomSlider.value = Math.round(newScale * 100);
-      elements.zoomValue.textContent = `${Math.round(newScale * 100)}%`;
-      renderCanvas();
+      setPhotoScale(photo, photo.scale + delta);
     }, { passive: false });
 
     // --- Export Options ---
     if (elements.exportFormatSelect) {
       elements.exportFormatSelect.addEventListener('change', (e) => {
         state.exportFormat = e.target.value;
+        saveSettings();
       });
     }
 
     if (elements.batchDownloadModeSelect) {
       elements.batchDownloadModeSelect.addEventListener('change', (e) => {
         state.batchExportMode = e.target.value;
+        saveSettings();
+      });
+    }
+
+    // Export progress dialog must not be dismissable with Escape mid-export
+    if (elements.progressDialog) {
+      elements.progressDialog.addEventListener('cancel', (e) => {
+        if (state.isExporting) e.preventDefault();
       });
     }
 
@@ -837,30 +1056,23 @@
       return;
     }
 
-    try {
-      if (!navigator.clipboard || !window.ClipboardItem) {
-        showToast('Clipboard API not supported in this browser. Use Download instead.');
-        return;
-      }
+    if (!navigator.clipboard || !window.ClipboardItem || !window.isSecureContext) {
+      showToast('Clipboard not available here (needs http://localhost or https). Use Download instead.');
+      return;
+    }
 
-      elements.mainCanvas.toBlob(async (blob) => {
-        if (!blob) {
-          showToast('Failed to create image blob');
-          return;
-        }
-        try {
-          await navigator.clipboard.write([
-            new ClipboardItem({ 'image/png': blob })
-          ]);
-          showToast('Copied to clipboard! Ready to paste into WhatsApp Web or Telegram (Ctrl+V)');
-        } catch (clipErr) {
-          console.error(clipErr);
-          showToast('Failed to copy image to clipboard');
-        }
-      }, 'image/png');
+    try {
+      renderCanvas();
+      // Pass a Promise to ClipboardItem synchronously so the user-gesture is
+      // kept (required by Safari; also works in Chrome/Edge).
+      const blobPromise = canvasToBlob(elements.mainCanvas, 'image/png');
+      await navigator.clipboard.write([
+        new ClipboardItem({ 'image/png': blobPromise })
+      ]);
+      showToast('Copied to clipboard! Ready to paste into WhatsApp Web or Telegram (Ctrl+V)');
     } catch (err) {
       console.error(err);
-      showToast('Could not copy to clipboard');
+      showToast('Failed to copy image to clipboard');
     }
   }
 
@@ -900,7 +1112,15 @@
         elements.addOverlayDialog.showModal();
         e.target.value = '';
       };
+      img.onerror = () => {
+        e.target.value = '';
+        showToast(`Could not read overlay image: ${file.name}`);
+      };
       img.src = dataUrl;
+    };
+    reader.onerror = () => {
+      e.target.value = '';
+      showToast(`Could not read file: ${file.name}`);
     };
     reader.readAsDataURL(file);
   }
@@ -925,7 +1145,7 @@
     );
 
     state.overlays.push(newOverlay);
-    saveCustomOverlaysToStorage();
+    const persisted = saveCustomOverlaysToStorage();
 
     if (targetRatio === 'both') {
       Object.keys(CONFIG.ratios).forEach(r => state.activeOverlayId[r] = newId);
@@ -944,7 +1164,10 @@
 
     updateOverlaysUI();
     renderCanvas();
-    showToast(`Added and applied overlay: "${name}"`);
+    saveSettings();
+    showToast(persisted
+      ? `Added and applied overlay: "${name}"`
+      : `Applied overlay "${name}" (too large to save for next visit)`);
   }
 
   function deleteCustomOverlay(id) {
@@ -990,41 +1213,68 @@
       elements.activeOverlaySelect.appendChild(opt);
     });
 
+    if (applicableOverlays.length === 0) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = 'No overlay for this ratio — use "+ Add Overlay"';
+      elements.activeOverlaySelect.appendChild(opt);
+    }
+    elements.activeOverlaySelect.disabled = applicableOverlays.length === 0;
+
+    // Built with DOM APIs (not innerHTML) so overlay names can't inject markup
     elements.overlayGallery.innerHTML = '';
     applicableOverlays.forEach(o => {
       const item = document.createElement('div');
       item.className = `overlay-item ${o.id === activeId ? 'active' : ''}`;
       item.title = o.name;
 
-      item.innerHTML = `
-        <div class="overlay-item-thumb">
-          <img src="${o.src}" alt="${o.name}">
-        </div>
-        <span class="overlay-item-name">${o.name}</span>
-        <span class="overlay-item-tag">${o.isDefault ? 'Official' : 'Custom'}</span>
-        ${!o.isDefault ? `<button type="button" class="overlay-item-del" title="Delete custom overlay">&times;</button>` : ''}
-      `;
+      const thumb = document.createElement('div');
+      thumb.className = 'overlay-item-thumb';
+      const img = document.createElement('img');
+      img.src = o.src;
+      img.alt = o.name;
+      thumb.appendChild(img);
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'overlay-item-name';
+      nameEl.textContent = o.name;
+
+      const tagEl = document.createElement('span');
+      tagEl.className = 'overlay-item-tag';
+      tagEl.textContent = o.isDefault ? 'Official' : 'Custom';
+
+      item.append(thumb, nameEl, tagEl);
+
+      if (!o.isDefault) {
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'overlay-item-del';
+        delBtn.title = 'Delete custom overlay';
+        delBtn.textContent = '×';
+        delBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          deleteCustomOverlay(o.id);
+        });
+        item.appendChild(delBtn);
+      }
 
       item.addEventListener('click', () => {
         state.activeOverlayId[currentRatio] = o.id;
         updateOverlaysUI();
         renderCanvas();
+        saveSettings();
       });
-
-      const delBtn = item.querySelector('.overlay-item-del');
-      if (delBtn) {
-        delBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          deleteCustomOverlay(o.id);
-        });
-      }
 
       elements.overlayGallery.appendChild(item);
     });
 
-    const activeOverlay = getActiveOverlay();
-    if (activeOverlay && elements.overlayMetaInfo) {
-      elements.overlayMetaInfo.innerHTML = `<span class="badge">Active: ${activeOverlay.name}</span>`;
+    if (elements.overlayMetaInfo) {
+      const activeOverlay = getActiveOverlay();
+      elements.overlayMetaInfo.textContent = '';
+      const badge = document.createElement('span');
+      badge.className = 'badge';
+      badge.textContent = activeOverlay ? `Active: ${activeOverlay.name}` : 'No overlay active for this ratio';
+      elements.overlayMetaInfo.appendChild(badge);
     }
   }
 
@@ -1053,6 +1303,7 @@
     const currentTheme = elements.html.getAttribute('data-theme') || 'dark';
     const newTheme = currentTheme === 'dark' ? 'light' : 'dark';
     elements.html.setAttribute('data-theme', newTheme);
+    try { localStorage.setItem(CONFIG.themeKey, newTheme); } catch (e) { /* ignore */ }
   }
 
   // --- Media Type Detection Helpers ---
@@ -1087,8 +1338,31 @@
     return `${mins}:${String(secs).padStart(2, '0')}`;
   }
 
+  // heic2any is ~1.3 MB, so only download it the first time a HEIC needs decoding
+  let heic2anyPromise = null;
+  function ensureHeic2any() {
+    if (typeof window.heic2any === 'function') return Promise.resolve(window.heic2any);
+    if (!heic2anyPromise) {
+      heic2anyPromise = new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = 'heic2any.min.js';
+        s.async = true;
+        s.onload = () => (typeof window.heic2any === 'function'
+          ? resolve(window.heic2any)
+          : reject(new Error('HEIC decoder failed to initialise')));
+        s.onerror = () => {
+          heic2anyPromise = null;
+          reject(new Error('Could not load HEIC decoder (heic2any.min.js)'));
+        };
+        document.head.appendChild(s);
+      });
+    }
+    return heic2anyPromise;
+  }
+
   async function convertImageToDisplayableUrl(file) {
     // 1. Try fast native backend converter (handles HEIC via pillow-heif + TIFF + EXIF orientation)
+    await backendReady;
     if (state.backendCapabilities.available) {
       try {
         const res = await fetch(`/api/convert-image?filename=${encodeURIComponent(file.name || 'image.heic')}`, {
@@ -1105,17 +1379,28 @@
     }
 
     // 2. Client-side HEIC/HEIF conversion using heic2any (works offline/GitHub Pages too!)
-    if (typeof window.heic2any === 'function') {
-      const converted = await window.heic2any({
-        blob: file,
-        toType: 'image/jpeg',
-        quality: 0.94
-      });
-      const blob = Array.isArray(converted) ? converted[0] : converted;
-      return URL.createObjectURL(blob);
+    //    heic2any only understands HEIC, so don't try it on TIFF/RAW etc.
+    const ext = (file.name || '').split('.').pop().toLowerCase();
+    const mightBeHeic = isHeicFile(file) || !isExoticImageFile(file);
+    if (mightBeHeic) {
+      try {
+        const heic2any = await ensureHeic2any();
+        const converted = await heic2any({
+          blob: file,
+          toType: 'image/jpeg',
+          quality: 0.94
+        });
+        const blob = Array.isArray(converted) ? converted[0] : converted;
+        return URL.createObjectURL(blob);
+      } catch (heicErr) {
+        if (isHeicFile(file)) {
+          const msg = heicErr && heicErr.message ? heicErr.message : String(heicErr);
+          throw new Error(`HEIC decode failed (${msg})`);
+        }
+      }
     }
 
-    throw new Error('No HEIC decoder available for ' + file.name);
+    throw new Error(`.${ext} files need the local server (run start_studio.bat) to convert`);
   }
 
   function loadHtmlImage(srcUrl) {
@@ -1155,7 +1440,7 @@
       mediaType: 'image',
       badgeTag: badgeTag,
       file: file,
-      name: file.name.replace(/\.[^/.]+$/, ''),
+      name: sanitizeFilename(file.name.replace(/\.[^/.]+$/, '')),
       srcUrl: displayUrl,
       img: img,
       video: null,
@@ -1164,11 +1449,7 @@
       panY: 0,
       rotation: 0,
       flipH: false,
-      bgType: 'frosted',
-      framingMode: 'fit-width',
-      frostedStyle: 'glass',
-      blurRadius: 45,
-      edgeStyle: 'crisp'
+      ...pickFramingDefaults()
     };
   }
 
@@ -1262,6 +1543,7 @@
       video = await tryLoadVideoElement(playUrl, 4000);
     } catch (nativeErr) {
       URL.revokeObjectURL(playUrl);
+      await backendReady;
       if (!state.backendCapabilities.available || !state.backendCapabilities.ffmpeg) {
         throw new Error(`Unsupported browser video format (${file.name}). Run local server with FFmpeg to auto-convert.`);
       }
@@ -1271,7 +1553,9 @@
         body: file
       });
       if (!res.ok) {
-        throw new Error(`Server transcode failed for ${file.name}`);
+        let detail = '';
+        try { detail = (await res.json()).error || ''; } catch (e) { /* not JSON */ }
+        throw new Error(`Server transcode failed for ${file.name}${detail ? ': ' + detail.slice(0, 160) : ''}`);
       }
       const mp4Blob = await res.blob();
       playUrl = URL.createObjectURL(mp4Blob);
@@ -1281,12 +1565,21 @@
     const thumbImg = await captureVideoThumbImage(video);
     video.currentTime = 0;
 
+    // Seeking is async: redraw once the requested frame is actually decoded
+    video.addEventListener('seeked', () => {
+      const active = getActivePhoto();
+      if (active && active.video === video && video.paused) {
+        renderCanvas();
+        updateVideoPlayerUI(active);
+      }
+    });
+
     return {
       id: 'media_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5),
       mediaType: 'video',
       badgeTag: 'VIDEO',
       file: file,
-      name: file.name.replace(/\.[^/.]+$/, ''),
+      name: sanitizeFilename(file.name.replace(/\.[^/.]+$/, '')),
       srcUrl: playUrl,
       img: thumbImg,
       video: video,
@@ -1295,11 +1588,7 @@
       panY: 0,
       rotation: 0,
       flipH: false,
-      bgType: 'frosted',
-      framingMode: 'fit-width',
-      frostedStyle: 'glass',
-      blurRadius: 45,
-      edgeStyle: 'crisp'
+      ...pickFramingDefaults()
     };
   }
 
@@ -1326,7 +1615,11 @@
     }
 
     let loadedCount = 0;
-    for (const file of mediaFiles) {
+    const totalFiles = mediaFiles.length;
+    for (const [fileIdx, file] of mediaFiles.entries()) {
+      if (totalFiles > 1) {
+        showToast(`Loading ${fileIdx + 1} of ${totalFiles}: ${file.name}`);
+      }
       try {
         const mediaObj = isVideoFile(file)
           ? await loadVideoMedia(file)
@@ -1347,8 +1640,9 @@
       }
     }
 
+    const skipped = files.length - mediaFiles.length + (mediaFiles.length - loadedCount);
     if (loadedCount > 0) {
-      showToast(`Added ${loadedCount} media file${loadedCount > 1 ? 's' : ''}`);
+      showToast(`Added ${loadedCount} media file${loadedCount > 1 ? 's' : ''}${skipped ? ` (${skipped} skipped)` : ''}`);
     }
   }
 
@@ -1426,11 +1720,14 @@
     const ratioTag = state.currentRatio.replace(':', 'x');
     const activeIdx = Math.max(0, state.activePhotoIndex);
     const wmTag = state.enableWatermark ? `_${getWatermarkCodeForIndex(activeIdx)}` : '';
-    const filename = `${active.name}_frame_${ratioTag}${wmTag}.png`;
+    const filename = sanitizeFilename(`${active.name}_frame_${ratioTag}${wmTag}`) + '.png';
     renderCanvas();
-    const dataUrl = elements.mainCanvas.toDataURL('image/png', 1.0);
-    triggerDownload(dataUrl, filename);
-    showToast(`Saved snapshot: ${filename}`);
+    canvasToBlob(elements.mainCanvas, 'image/png')
+      .then(blob => {
+        triggerBlobDownload(blob, filename);
+        showToast(`Saved snapshot: ${filename}`);
+      })
+      .catch(err => showToast(`Snapshot failed: ${err.message}`));
   }
 
   function updateQueueUI() {
@@ -1441,9 +1738,9 @@
     if (count > 0) {
       elements.queueContainer.classList.add('has-items');
       elements.emptyState.style.display = 'none';
-      elements.downloadCurrentBtn.disabled = false;
-      elements.batchExportBtn.disabled = false;
-      if (elements.copyClipboardBtn) elements.copyClipboardBtn.disabled = false;
+      elements.downloadCurrentBtn.disabled = state.isExporting;
+      elements.batchExportBtn.disabled = state.isExporting;
+      if (elements.copyClipboardBtn) elements.copyClipboardBtn.disabled = state.isExporting;
     } else {
       elements.queueContainer.classList.remove('has-items');
       elements.emptyState.style.display = 'flex';
@@ -1462,29 +1759,66 @@
       }
     }
 
+    // Built with DOM APIs so file names can never inject HTML
     elements.queueList.innerHTML = '';
+    const startSno = parseInt(state.watermarkStartSno, 10) || 1;
     state.photos.forEach((photo, index) => {
       const item = document.createElement('div');
       item.className = `queue-thumb-item ${index === state.activePhotoIndex ? 'active' : ''}`;
-      item.title = `${photo.name} (#${formatSno(state.watermarkStartSno + index)})`;
-      const badgeHtml = photo.badgeTag ? `<span class="queue-thumb-badge">${photo.badgeTag}</span>` : '';
-      item.innerHTML = `
-        <img src="${photo.img.src}" class="queue-thumb-img" alt="${photo.name}">
-        ${badgeHtml}
-        <button type="button" class="queue-thumb-del" title="Remove Item">&times;</button>
-      `;
+      item.setAttribute('role', 'listitem');
+      item.tabIndex = 0;
+      item.title = `${photo.name} (SNO ${formatSno(startSno + index)})`;
 
-      item.querySelector('img').addEventListener('click', () => {
-        setActivePhoto(index);
+      const img = document.createElement('img');
+      img.src = photo.img.src;
+      img.className = 'queue-thumb-img';
+      img.alt = photo.name;
+      img.draggable = false;
+      item.appendChild(img);
+
+      if (photo.badgeTag) {
+        const badge = document.createElement('span');
+        badge.className = 'queue-thumb-badge';
+        badge.textContent = photo.badgeTag;
+        item.appendChild(badge);
+      }
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'queue-thumb-del';
+      delBtn.title = 'Remove Item';
+      delBtn.setAttribute('aria-label', `Remove ${photo.name}`);
+      delBtn.textContent = '×';
+      item.appendChild(delBtn);
+
+      item.addEventListener('click', () => setActivePhoto(index));
+      item.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          setActivePhoto(index);
+        } else if (e.key === 'Delete') {
+          e.preventDefault();
+          removePhotoFromQueue(index);
+        }
       });
 
-      item.querySelector('.queue-thumb-del').addEventListener('click', (e) => {
+      delBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         removePhotoFromQueue(index);
       });
 
       elements.queueList.appendChild(item);
     });
+
+    // Keep the active thumbnail visible (horizontal scroll only, never jump the sidebar)
+    const activeEl = elements.queueList.children[state.activePhotoIndex];
+    const scroller = elements.queueContainer;
+    if (activeEl && scroller) {
+      const left = activeEl.offsetLeft - scroller.offsetLeft;
+      const right = left + activeEl.offsetWidth;
+      if (left < scroller.scrollLeft) scroller.scrollLeft = left - 8;
+      else if (right > scroller.scrollLeft + scroller.clientWidth) scroller.scrollLeft = right - scroller.clientWidth + 8;
+    }
   }
 
   function setActivePhoto(index) {
@@ -1529,6 +1863,10 @@
     }
 
     state.photos.splice(index, 1);
+    // Keep the same photo selected when an earlier item is removed
+    if (index < state.activePhotoIndex) {
+      state.activePhotoIndex -= 1;
+    }
     if (state.activePhotoIndex >= state.photos.length) {
       state.activePhotoIndex = state.photos.length - 1;
     }
@@ -1550,30 +1888,54 @@
     return null;
   }
 
+  function pickFramingDefaults() {
+    const out = {};
+    FRAMING_KEYS.forEach(k => {
+      out[k] = state.framingDefaults[k] !== undefined ? state.framingDefaults[k] : DEFAULT_FRAMING[k];
+    });
+    return out;
+  }
+
+  // Reset only position/scale/rotation — background & framing choices are kept
   function resetPhotoTransform(photo) {
     photo.scale = 1.0;
     photo.panX = 0;
     photo.panY = 0;
     photo.rotation = 0;
     photo.flipH = false;
-    photo.bgType = 'frosted';
-    photo.framingMode = 'fit-width';
-    photo.frostedStyle = 'glass';
-    photo.blurRadius = 45;
-    photo.edgeStyle = 'crisp';
+  }
+
+  function setPhotoScale(photo, newScale) {
+    photo.scale = clamp(newScale, CONFIG.minScale, CONFIG.maxScale);
+    const pct = Math.round(photo.scale * 100);
+    elements.zoomSlider.value = pct;
+    elements.zoomValue.textContent = `${pct}%`;
+    scheduleRender();
+  }
+
+  function setPhotoPan(photo, x, y) {
+    photo.panX = Math.round(x);
+    photo.panY = Math.round(y);
+    elements.panXSlider.value = photo.panX;
+    elements.panYSlider.value = photo.panY;
+    scheduleRender();
+  }
+
+  function syncFramingControls(src) {
+    const s = Object.assign({}, DEFAULT_FRAMING, src || {});
+    if (elements.bgTypeSelect) elements.bgTypeSelect.value = s.bgType;
+    if (elements.framingSelect) elements.framingSelect.value = s.framingMode;
+    if (elements.frostedStyleSelect) elements.frostedStyleSelect.value = s.frostedStyle;
+    if (elements.blurRadiusSlider) {
+      elements.blurRadiusSlider.value = s.blurRadius;
+      elements.blurRadiusValue.textContent = `${s.blurRadius}px`;
+    }
+    if (elements.edgeStyleSelect) elements.edgeStyleSelect.value = s.edgeStyle;
+    toggleBgOptionsUI(s.bgType);
   }
 
   function syncControlsToPhoto(photo) {
-    if (elements.bgTypeSelect) elements.bgTypeSelect.value = photo.bgType || 'frosted';
-    if (elements.framingSelect) elements.framingSelect.value = photo.framingMode || 'fit-width';
-    if (elements.frostedStyleSelect) elements.frostedStyleSelect.value = photo.frostedStyle || 'glass';
-    if (elements.blurRadiusSlider) {
-      elements.blurRadiusSlider.value = photo.blurRadius || 45;
-      elements.blurRadiusValue.textContent = `${photo.blurRadius || 45}px`;
-    }
-    if (elements.edgeStyleSelect) elements.edgeStyleSelect.value = photo.edgeStyle || 'crisp';
-    toggleBgOptionsUI(photo.bgType || 'frosted');
-
+    syncFramingControls(photo);
     elements.zoomSlider.value = Math.round(photo.scale * 100);
     elements.zoomValue.textContent = `${Math.round(photo.scale * 100)}%`;
     elements.panXSlider.value = photo.panX;
@@ -1587,12 +1949,15 @@
       elements.fitStatusBadge.textContent = 'No photo loaded';
       return;
     }
+    const cropNote = photo.framingMode === 'cover' ? 'Cropped to Fill' : 'Zero Crop';
     if (photo.bgType === 'gradient') {
-      elements.fitStatusBadge.textContent = 'Smart Dynamic Gradient (Zero Crop)';
+      elements.fitStatusBadge.textContent = `Smart Dynamic Gradient (${cropNote})`;
     } else if (photo.bgType === 'frosted') {
-      elements.fitStatusBadge.textContent = 'Frosted Blur Extension (Zero Crop)';
+      elements.fitStatusBadge.textContent = `Frosted Blur Extension (${cropNote})`;
+    } else if (photo.bgType === 'transparent') {
+      elements.fitStatusBadge.textContent = `Transparent Backdrop (${cropNote})`;
     } else {
-      elements.fitStatusBadge.textContent = 'Zero Crop (Solid Backdrop)';
+      elements.fitStatusBadge.textContent = `Solid Backdrop (${cropNote})`;
     }
   }
 
@@ -1604,42 +1969,60 @@
     return { x: e.clientX, y: e.clientY };
   }
 
+  function getTouchDistance(e) {
+    const a = e.touches[0], b = e.touches[1];
+    return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+  }
+
   function onPointerDown(e) {
     const photo = getActivePhoto();
     if (!photo) return;
-    
+    if (e.type === 'mousedown' && e.button !== 0) return;
+
+    // Two-finger pinch to zoom on touch screens
+    if (e.touches && e.touches.length >= 2) {
+      if (e.cancelable) e.preventDefault();
+      state.isDragging = false;
+      state.pinchStart = { dist: getTouchDistance(e), scale: photo.scale };
+      return;
+    }
+
+    if (e.cancelable && e.type === 'touchstart') e.preventDefault();
     state.isDragging = true;
     elements.mainCanvas.classList.add('is-dragging');
-    const pos = getPointerPos(e);
-    state.dragStart = pos;
+    state.dragStart = getPointerPos(e);
     state.initialPan = { x: photo.panX, y: photo.panY };
   }
 
   function onPointerMove(e) {
-    if (!state.isDragging) return;
     const photo = getActivePhoto();
     if (!photo) return;
 
+    if (state.pinchStart && e.touches && e.touches.length >= 2) {
+      if (e.cancelable) e.preventDefault();
+      const ratio = getTouchDistance(e) / (state.pinchStart.dist || 1);
+      setPhotoScale(photo, state.pinchStart.scale * ratio);
+      return;
+    }
+
+    if (!state.isDragging) return;
     if (e.cancelable) e.preventDefault();
     const pos = getPointerPos(e);
-    
+
     const rect = elements.mainCanvas.getBoundingClientRect();
+    if (!rect.width) return;
     const currentConfig = CONFIG.ratios[state.currentRatio] || CONFIG.ratios['4:5'];
     const scaleFactor = currentConfig.width / rect.width;
 
     const dx = (pos.x - state.dragStart.x) * scaleFactor;
     const dy = (pos.y - state.dragStart.y) * scaleFactor;
-
-    photo.panX = Math.round(state.initialPan.x + dx);
-    photo.panY = Math.round(state.initialPan.y + dy);
-
-    elements.panXSlider.value = photo.panX;
-    elements.panYSlider.value = photo.panY;
-
-    renderCanvas();
+    setPhotoPan(photo, state.initialPan.x + dx, state.initialPan.y + dy);
   }
 
-  function onPointerUp() {
+  function onPointerUp(e) {
+    if (e && e.touches && e.touches.length < 2) {
+      state.pinchStart = null;
+    }
     if (state.isDragging) {
       state.isDragging = false;
       elements.mainCanvas.classList.remove('is-dragging');
@@ -1650,52 +2033,168 @@
   function handleKeyboardShortcuts(e) {
     const photo = getActivePhoto();
     if (!photo) return;
-    if (['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
+    // Leave browser shortcuts (Ctrl +/- zoom, Ctrl+arrows, etc.) alone
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const active = document.activeElement;
+    const tag = active ? active.tagName : '';
+    if (['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(tag) || (active && active.isContentEditable)) return;
+    if (document.querySelector('dialog[open]')) return;
 
     const step = e.shiftKey ? 20 : 5;
-    if (e.key === 'ArrowLeft') {
-      photo.panX -= step;
-      elements.panXSlider.value = photo.panX;
-      renderCanvas();
-      e.preventDefault();
-    } else if (e.key === 'ArrowRight') {
-      photo.panX += step;
-      elements.panXSlider.value = photo.panX;
-      renderCanvas();
-      e.preventDefault();
-    } else if (e.key === 'ArrowUp') {
-      photo.panY -= step;
-      elements.panYSlider.value = photo.panY;
-      renderCanvas();
-      e.preventDefault();
-    } else if (e.key === 'ArrowDown') {
-      photo.panY += step;
-      elements.panYSlider.value = photo.panY;
-      renderCanvas();
-      e.preventDefault();
-    } else if (e.key === '+' || e.key === '=') {
-      photo.scale = Math.min(2.5, photo.scale + 0.05);
-      elements.zoomSlider.value = Math.round(photo.scale * 100);
-      elements.zoomValue.textContent = `${Math.round(photo.scale * 100)}%`;
-      renderCanvas();
-      e.preventDefault();
-    } else if (e.key === '-' || e.key === '_') {
-      photo.scale = Math.max(0.4, photo.scale - 0.05);
-      elements.zoomSlider.value = Math.round(photo.scale * 100);
-      elements.zoomValue.textContent = `${Math.round(photo.scale * 100)}%`;
-      renderCanvas();
-      e.preventDefault();
-    } else if (e.code === 'Space' && photo.mediaType === 'video') {
-      toggleActiveVideoPlayback();
-      e.preventDefault();
+    let handled = true;
+    switch (e.key) {
+      case 'ArrowLeft': setPhotoPan(photo, photo.panX - step, photo.panY); break;
+      case 'ArrowRight': setPhotoPan(photo, photo.panX + step, photo.panY); break;
+      case 'ArrowUp': setPhotoPan(photo, photo.panX, photo.panY - step); break;
+      case 'ArrowDown': setPhotoPan(photo, photo.panX, photo.panY + step); break;
+      case '+':
+      case '=': setPhotoScale(photo, photo.scale + 0.05); break;
+      case '-':
+      case '_': setPhotoScale(photo, photo.scale - 0.05); break;
+      case 'PageDown': if (state.activePhotoIndex < state.photos.length - 1) setActivePhoto(state.activePhotoIndex + 1); break;
+      case 'PageUp': if (state.activePhotoIndex > 0) setActivePhoto(state.activePhotoIndex - 1); break;
+      default:
+        handled = false;
     }
+    if (!handled && e.code === 'Space' && photo.mediaType === 'video') {
+      toggleActiveVideoPlayback();
+      handled = true;
+    }
+    if (handled) e.preventDefault();
   }
 
   // --- Rendering Engine ---
-  let videoBlurCanvas = null;
+  // Reusable work canvases (avoid allocating new canvases every frame)
+  const workCanvases = {
+    pad: document.createElement('canvas'),
+    blur: document.createElement('canvas'),
+    tiny: document.createElement('canvas'),
+    feather: document.createElement('canvas'),
+    sample: document.createElement('canvas')
+  };
+
+  let canvasFilterSupported = null;
+  function supportsCanvasFilter() {
+    if (canvasFilterSupported !== null) return canvasFilterSupported;
+    try {
+      const c = document.createElement('canvas');
+      c.width = 5;
+      c.height = 5;
+      const x = c.getContext('2d');
+      x.filter = 'blur(1px)';
+      x.fillStyle = '#fff';
+      x.fillRect(2, 2, 1, 1);
+      // If blur works, the white pixel bleeds into its neighbour
+      canvasFilterSupported = x.getImageData(1, 2, 1, 1).data[3] > 0;
+    } catch (e) {
+      canvasFilterSupported = false;
+    }
+    return canvasFilterSupported;
+  }
+
+  function sizeCanvas(c, w, h) {
+    w = Math.max(1, Math.round(w));
+    h = Math.max(1, Math.round(h));
+    if (c.width !== w || c.height !== h) {
+      c.width = w;
+      c.height = h;
+    }
+    return c;
+  }
+
+  // Draw a source centred at (cx, cy) with the photo's rotation/flip applied
+  function drawTransformed(targetCtx, drawable, cx, cy, w, h, rotation, flipH) {
+    targetCtx.save();
+    targetCtx.translate(cx, cy);
+    if (rotation) targetCtx.rotate((rotation * Math.PI) / 180);
+    if (flipH) targetCtx.scale(-1, 1);
+    targetCtx.drawImage(drawable, -w / 2, -h / 2, w, h);
+    targetCtx.restore();
+  }
+
+  function getFrostedStyleFilter(style) {
+    switch (style) {
+      case 'bright': return 'brightness(1.04) contrast(0.96)';
+      case 'dark': return 'brightness(0.68) contrast(1.12)';
+      case 'vibrant': return 'saturate(1.35) brightness(0.94)';
+      case 'glass':
+      default: return 'brightness(0.92) contrast(1.05)';
+    }
+  }
+
+  /**
+   * Builds the frosted background at 1/4 resolution (fast, and a blur hides
+   * the lower resolution completely). The source is over-scanned by 3 sigma
+   * on every side so the blur never pulls in transparent pixels — this is
+   * what previously produced faded/see-through edges at high blur strengths.
+   * Returns a canvas of size (targetWidth*f, targetHeight*f).
+   */
+  function buildFrostedBackground(outCanvas, drawable, imgW, imgH, photo, targetWidth, targetHeight) {
+    const f = 0.25;
+    const radius = photo.blurRadius || 45;
+    const sigma = Math.max(2, radius * f);
+    const pad = Math.ceil(sigma * 3);
+    const sW = Math.max(16, Math.round(targetWidth * f));
+    const sH = Math.max(16, Math.round(targetHeight * f));
+    const pW = sW + pad * 2;
+    const pH = sH + pad * 2;
+
+    const sideways = isRotatedSideways(photo);
+    const effW = sideways ? imgH : imgW;
+    const effH = sideways ? imgW : imgH;
+    const coverScale = Math.max(pW / effW, pH / effH) * 1.04;
+
+    // 1. Over-scanned, un-blurred copy (fully opaque out to every edge)
+    const padCanvas = sizeCanvas(workCanvases.pad, pW, pH);
+    const pCtx = padCanvas.getContext('2d');
+    pCtx.clearRect(0, 0, pW, pH);
+    pCtx.imageSmoothingEnabled = true;
+    pCtx.imageSmoothingQuality = 'medium';
+    drawTransformed(pCtx, drawable, pW / 2, pH / 2, imgW * coverScale, imgH * coverScale, photo.rotation, photo.flipH);
+
+    // 2. Blur into the output canvas
+    sizeCanvas(outCanvas, sW, sH);
+    const oCtx = outCanvas.getContext('2d');
+    oCtx.clearRect(0, 0, sW, sH);
+    oCtx.imageSmoothingEnabled = true;
+    oCtx.imageSmoothingQuality = 'high';
+
+    if (supportsCanvasFilter()) {
+      oCtx.filter = `blur(${sigma.toFixed(1)}px) ${getFrostedStyleFilter(photo.frostedStyle)}`;
+      oCtx.drawImage(padCanvas, -pad, -pad);
+      oCtx.filter = 'none';
+    } else {
+      // Safari fallback: down-scale then smooth up-scale approximates a blur
+      const tinyW = Math.max(2, Math.round(pW / sigma));
+      const tinyH = Math.max(2, Math.round(pH / sigma));
+      const tiny = sizeCanvas(workCanvases.tiny, tinyW, tinyH);
+      const tCtx = tiny.getContext('2d');
+      tCtx.imageSmoothingEnabled = true;
+      tCtx.imageSmoothingQuality = 'high';
+      tCtx.clearRect(0, 0, tinyW, tinyH);
+      tCtx.drawImage(padCanvas, 0, 0, tinyW, tinyH);
+      oCtx.drawImage(
+        tiny,
+        (pad / pW) * tinyW, (pad / pH) * tinyH, (sW / pW) * tinyW, (sH / pH) * tinyH,
+        0, 0, sW, sH
+      );
+      // Approximate the style filters with a tint
+      if (photo.frostedStyle === 'dark') {
+        oCtx.fillStyle = 'rgba(0, 0, 0, 0.3)';
+        oCtx.fillRect(0, 0, sW, sH);
+      }
+    }
+    return outCanvas;
+  }
 
   function renderItemToContext(targetCtx, mediaItem, watermarkCode, canvasWidth, canvasHeight, customSource = null) {
+    targetCtx.save();
+    targetCtx.setTransform(1, 0, 0, 1, 0, 0);
+    targetCtx.globalAlpha = 1;
+    targetCtx.globalCompositeOperation = 'source-over';
+    targetCtx.filter = 'none';
     targetCtx.clearRect(0, 0, canvasWidth, canvasHeight);
+    targetCtx.restore();
 
     if (mediaItem && (mediaItem.img || mediaItem.video)) {
       drawPhotoLayer(targetCtx, mediaItem, canvasWidth, canvasHeight, customSource);
@@ -1720,6 +2219,7 @@
     }
   }
 
+  let renderQueued = false;
   function renderCanvas() {
     const config = CONFIG.ratios[state.currentRatio] || CONFIG.ratios['4:5'];
     const photo = getActivePhoto();
@@ -1728,16 +2228,26 @@
     renderItemToContext(ctx, photo, watermarkCode, config.width, config.height);
   }
 
+  // Coalesce bursts of slider/drag events into one render per animation frame
+  function scheduleRender() {
+    if (renderQueued) return;
+    renderQueued = true;
+    requestAnimationFrame(() => {
+      renderQueued = false;
+      renderCanvas();
+    });
+  }
+
   /**
    * Draws the photo or video frame layer: supports Frosted Blur, Smart Dynamic Gradient, or Solid
    */
   function drawPhotoLayer(targetCtx, photo, targetWidth, targetHeight, customSource = null) {
-    const isVideo = photo.mediaType === 'video' && (customSource || photo.video);
+    const isVideo = photo.mediaType === 'video' && Boolean(customSource || photo.video);
     const drawable = customSource || (isVideo ? photo.video : photo.img);
     if (!drawable) return;
 
-    const imgW = isVideo ? (drawable.videoWidth || 1080) : (drawable.naturalWidth || drawable.width);
-    const imgH = isVideo ? (drawable.videoHeight || 1920) : (drawable.naturalHeight || drawable.height);
+    const imgW = isVideo ? drawable.videoWidth : (drawable.naturalWidth || drawable.width);
+    const imgH = isVideo ? drawable.videoHeight : (drawable.naturalHeight || drawable.height);
     if (!imgW || !imgH) return;
 
     const bgType = photo.bgType || 'frosted';
@@ -1746,63 +2256,25 @@
     // STEP 1: BACKGROUND LAYER
     // ------------------------------------------------------------------------
     if (bgType === 'frosted') {
-      // Frosted Blur Extension (uses downsampled blur helper for smooth 60fps video playback)
-      const coverScale = Math.max(targetWidth / imgW, targetHeight / imgH) * 1.10;
-      const bw = imgW * coverScale;
-      const bh = imgH * coverScale;
-      const bx = (targetWidth - bw) / 2;
-      const by = (targetHeight - bh) / 2;
-
-      const radius = photo.blurRadius || 45;
-      let styleFilter = '';
-      switch (photo.frostedStyle) {
-        case 'bright':
-          styleFilter = ' brightness(1.04) contrast(0.96)';
-          break;
-        case 'dark':
-          styleFilter = ' brightness(0.68) contrast(1.12)';
-          break;
-        case 'vibrant':
-          styleFilter = ' saturate(1.35) brightness(0.94)';
-          break;
-        case 'glass':
-        default:
-          styleFilter = ' brightness(0.92) contrast(1.05)';
-          break;
-      }
-
-      targetCtx.save();
+      let bgCanvas;
       if (isVideo) {
-        if (!videoBlurCanvas) {
-          videoBlurCanvas = document.createElement('canvas');
-        }
-        const scaleFactor = 0.25;
-        const smallW = Math.max(64, Math.round(targetWidth * scaleFactor));
-        const smallH = Math.max(64, Math.round(targetHeight * scaleFactor));
-        if (videoBlurCanvas.width !== smallW || videoBlurCanvas.height !== smallH) {
-          videoBlurCanvas.width = smallW;
-          videoBlurCanvas.height = smallH;
-        }
-        const vbCtx = videoBlurCanvas.getContext('2d');
-        vbCtx.clearRect(0, 0, smallW, smallH);
-        vbCtx.filter = `blur(${Math.max(4, Math.round(radius * scaleFactor))}px)${styleFilter}`;
-        vbCtx.drawImage(
-          drawable,
-          bx * scaleFactor,
-          by * scaleFactor,
-          bw * scaleFactor,
-          bh * scaleFactor
-        );
-        vbCtx.filter = 'none';
-        targetCtx.drawImage(videoBlurCanvas, 0, 0, targetWidth, targetHeight);
+        // Video frames change constantly; rebuild into a shared canvas
+        bgCanvas = buildFrostedBackground(workCanvases.blur, drawable, imgW, imgH, photo, targetWidth, targetHeight);
       } else {
-        targetCtx.filter = `blur(${radius}px)${styleFilter}`;
-        targetCtx.drawImage(drawable, bx, by, bw, bh);
-        targetCtx.filter = 'none';
+        // Still images: cache per settings so dragging/zooming stays smooth
+        const key = [targetWidth, targetHeight, photo.blurRadius, photo.frostedStyle, photo.rotation, photo.flipH, imgW, imgH].join('|');
+        if (!photo._bgCache || photo._bgCache.key !== key) {
+          const c = (photo._bgCache && photo._bgCache.canvas) || document.createElement('canvas');
+          buildFrostedBackground(c, drawable, imgW, imgH, photo, targetWidth, targetHeight);
+          photo._bgCache = { key, canvas: c };
+        }
+        bgCanvas = photo._bgCache.canvas;
       }
-      targetCtx.restore();
 
       targetCtx.save();
+      targetCtx.imageSmoothingEnabled = true;
+      targetCtx.imageSmoothingQuality = 'high';
+      targetCtx.drawImage(bgCanvas, 0, 0, targetWidth, targetHeight);
       if (photo.frostedStyle === 'bright') {
         targetCtx.fillStyle = 'rgba(255, 255, 255, 0.12)';
       } else if (photo.frostedStyle === 'dark') {
@@ -1812,10 +2284,9 @@
       }
       targetCtx.fillRect(0, 0, targetWidth, targetHeight);
       targetCtx.restore();
-
     } else if (bgType === 'gradient') {
       // Smart Dynamic Gradient extracted from photo or video frame
-      drawSmartDynamicGradient(targetCtx, drawable, targetWidth, targetHeight);
+      drawSmartDynamicGradient(targetCtx, drawable, imgW, imgH, photo, targetWidth, targetHeight);
     } else if (bgType === 'dark') {
       targetCtx.fillStyle = '#18181b';
       targetCtx.fillRect(0, 0, targetWidth, targetHeight);
@@ -1827,74 +2298,136 @@
     // ------------------------------------------------------------------------
     // STEP 2: FOREGROUND MEDIA LAYER (ZERO CROP BY DEFAULT)
     // ------------------------------------------------------------------------
-    targetCtx.save();
+    // When rotated 90/270 the photo's on-canvas width is its natural height
+    const sideways = isRotatedSideways(photo);
+    const effW = sideways ? imgH : imgW;
+    const effH = sideways ? imgW : imgH;
 
     let baseScale;
     if (photo.framingMode === 'fit-width') {
-      baseScale = targetWidth / imgW;
+      baseScale = targetWidth / effW;
     } else if (photo.framingMode === 'fit-height') {
-      baseScale = targetHeight / imgH;
+      baseScale = targetHeight / effH;
     } else if (photo.framingMode === 'cover') {
-      baseScale = Math.max(targetWidth / imgW, targetHeight / imgH);
+      baseScale = Math.max(targetWidth / effW, targetHeight / effH);
     } else {
-      baseScale = Math.min(targetWidth / imgW, targetHeight / imgH);
+      baseScale = Math.min(targetWidth / effW, targetHeight / effH);
     }
 
     const totalScale = baseScale * photo.scale;
     const drawW = imgW * totalScale;
     const drawH = imgH * totalScale;
 
-    targetCtx.translate(targetWidth / 2 + photo.panX, targetHeight / 2 + photo.panY);
+    let source = drawable;
+    if (photo.edgeStyle === 'soft') {
+      source = buildFeatheredSource(drawable, drawW, drawH) || drawable;
+    }
 
+    targetCtx.save();
+    targetCtx.imageSmoothingEnabled = true;
+    targetCtx.imageSmoothingQuality = 'high';
+    targetCtx.translate(targetWidth / 2 + photo.panX, targetHeight / 2 + photo.panY);
     if (photo.rotation) {
       targetCtx.rotate((photo.rotation * Math.PI) / 180);
     }
-
     if (photo.flipH) {
       targetCtx.scale(-1, 1);
     }
 
     if (photo.edgeStyle === 'shadow') {
+      const s = Math.min(targetWidth, targetHeight) / 1080;
       targetCtx.shadowColor = 'rgba(0, 0, 0, 0.45)';
-      targetCtx.shadowBlur = 28;
-      targetCtx.shadowOffsetY = 6;
-    } else if (photo.edgeStyle === 'soft') {
-      targetCtx.shadowColor = 'rgba(0, 0, 0, 0.25)';
-      targetCtx.shadowBlur = 14;
+      targetCtx.shadowBlur = 28 * s;
+      targetCtx.shadowOffsetY = 6 * s;
     }
 
-    targetCtx.drawImage(drawable, -drawW / 2, -drawH / 2, drawW, drawH);
+    targetCtx.drawImage(source, -drawW / 2, -drawH / 2, drawW, drawH);
     targetCtx.restore();
   }
 
   /**
-   * Smart Dynamic Color Gradient Extractor
+   * Real feathered edge: copy the media into a work canvas and erase a soft
+   * gradient band along all four edges (previously this was just a shadow).
    */
-  function drawSmartDynamicGradient(targetCtx, img, targetWidth, targetHeight) {
-    try {
-      const helperCanvas = document.createElement('canvas');
-      helperCanvas.width = 4;
-      helperCanvas.height = 4;
-      const hCtx = helperCanvas.getContext('2d');
-      hCtx.drawImage(img, 0, 0, 4, 4);
-      const data = hCtx.getImageData(0, 0, 4, 4).data;
+  function buildFeatheredSource(drawable, drawW, drawH) {
+    const maxSide = 4096;
+    const k = Math.min(1, maxSide / Math.max(drawW, drawH));
+    const w = Math.max(2, Math.round(drawW * k));
+    const h = Math.max(2, Math.round(drawH * k));
+    const c = sizeCanvas(workCanvases.feather, w, h);
+    const fctx = c.getContext('2d');
+    fctx.save();
+    fctx.globalCompositeOperation = 'source-over';
+    fctx.clearRect(0, 0, w, h);
+    fctx.drawImage(drawable, 0, 0, w, h);
 
-      // Sample top, middle, bottom pixels
-      const rTop = data[0], gTop = data[1], bTop = data[2];
-      const rMid = data[24], gMid = data[25], bMid = data[26];
-      const rBot = data[60], gBot = data[61], bBot = data[62];
+    const band = Math.max(4, Math.round(Math.min(w, h) * 0.07));
+    fctx.globalCompositeOperation = 'destination-out';
+    const edges = [
+      [0, 0, band, 0, 0, 0, band, h],
+      [w, 0, w - band, 0, w - band, 0, band, h],
+      [0, 0, 0, band, 0, 0, w, band],
+      [0, h, 0, h - band, 0, h - band, w, band]
+    ];
+    edges.forEach(([x0, y0, x1, y1, rx, ry, rw, rh]) => {
+      const g = fctx.createLinearGradient(x0, y0, x1, y1);
+      g.addColorStop(0, 'rgba(0,0,0,1)');
+      g.addColorStop(1, 'rgba(0,0,0,0)');
+      fctx.fillStyle = g;
+      fctx.fillRect(rx, ry, rw, rh);
+    });
+    fctx.restore();
+    return c;
+  }
+
+  /**
+   * Smart Dynamic Color Gradient: averages the top, middle and bottom bands
+   * of the (rotated) photo into a 3-stop vertical gradient.
+   */
+  function drawSmartDynamicGradient(targetCtx, drawable, imgW, imgH, photo, targetWidth, targetHeight) {
+    try {
+      const sideways = isRotatedSideways(photo);
+      const effW = sideways ? imgH : imgW;
+      const effH = sideways ? imgW : imgH;
+      const n = 12;
+      const sampleCanvas = sizeCanvas(workCanvases.sample, n, n);
+      const sCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
+      sCtx.clearRect(0, 0, n, n);
+      sCtx.imageSmoothingEnabled = true;
+      sCtx.imageSmoothingQuality = 'high';
+      const k = Math.max(n / effW, n / effH);
+      drawTransformed(sCtx, drawable, n / 2, n / 2, imgW * k, imgH * k, photo.rotation, photo.flipH);
+      const data = sCtx.getImageData(0, 0, n, n).data;
+
+      const avgRows = (r0, r1) => {
+        let r = 0, g = 0, b = 0, count = 0;
+        for (let y = r0; y < r1; y++) {
+          for (let x = 0; x < n; x++) {
+            const i = (y * n + x) * 4;
+            if (data[i + 3] < 8) continue;
+            r += data[i]; g += data[i + 1]; b += data[i + 2]; count++;
+          }
+        }
+        if (!count) return [30, 41, 59];
+        return [Math.round(r / count), Math.round(g / count), Math.round(b / count)];
+      };
+
+      const top = avgRows(0, 4);
+      const mid = avgRows(4, 8);
+      const bot = avgRows(8, n);
 
       const grad = targetCtx.createLinearGradient(0, 0, 0, targetHeight);
-      grad.addColorStop(0, `rgb(${rTop}, ${gTop}, ${bTop})`);
-      grad.addColorStop(0.5, `rgb(${rMid}, ${gMid}, ${bMid})`);
-      grad.addColorStop(1, `rgb(${rBot}, ${gBot}, ${bBot})`);
+      grad.addColorStop(0, `rgb(${top.join(',')})`);
+      grad.addColorStop(0.5, `rgb(${mid.join(',')})`);
+      grad.addColorStop(1, `rgb(${bot.join(',')})`);
 
+      targetCtx.save();
       targetCtx.fillStyle = grad;
       targetCtx.fillRect(0, 0, targetWidth, targetHeight);
-
       // Subtle dark wash over gradient for cinematic depth
       targetCtx.fillStyle = 'rgba(0, 0, 0, 0.25)';
       targetCtx.fillRect(0, 0, targetWidth, targetHeight);
+      targetCtx.restore();
     } catch (e) {
       targetCtx.fillStyle = '#1e293b';
       targetCtx.fillRect(0, 0, targetWidth, targetHeight);
@@ -1907,6 +2440,8 @@
   function drawOverlayLayer(targetCtx, targetWidth, targetHeight) {
     const activeOverlay = getActiveOverlay();
     if (!activeOverlay || !activeOverlay.img) return;
+    const oImg = activeOverlay.img;
+    if (!oImg.complete || !oImg.naturalWidth) return; // still loading or broken
 
     targetCtx.save();
     targetCtx.globalAlpha = state.overlayOpacity;
@@ -1945,87 +2480,94 @@
   }
 
   /**
-   * Draws the optional Campaign Caption / Name Badge
+   * Draws the optional Campaign Caption / Name Badge.
+   * Sizes scale with the canvas (so 16:9 isn't tiny) and long text shrinks to fit.
    */
   function drawCaptionBadgeLayer(targetCtx, targetWidth, targetHeight) {
-    const text = state.captionText.trim();
+    const text = (state.captionText || '').trim();
     if (!text) return;
 
-    targetCtx.save();
-    const fontSize = 28;
-    targetCtx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif`;
-    
-    const textMetrics = targetCtx.measureText(text);
-    const textW = textMetrics.width;
-    const pillPaddingX = 28;
-    const pillPaddingY = 12;
-    const pillW = textW + pillPaddingX * 2;
-    const pillH = fontSize + pillPaddingY * 2;
+    const unit = Math.min(targetWidth, targetHeight) / 1080;
+    const fontStack = '"Noto Sans Gurmukhi", "Raavi", "Nirmala UI", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
+    let fontSize = Math.round(30 * unit);
+    const pillPaddingX = Math.round(30 * unit);
+    const maxPillW = targetWidth * 0.9;
 
-    let pillX = (targetWidth - pillW) / 2;
+    targetCtx.save();
+    targetCtx.font = `600 ${fontSize}px ${fontStack}`;
+    let textW = targetCtx.measureText(text).width;
+    if (textW + pillPaddingX * 2 > maxPillW) {
+      fontSize = Math.max(12, Math.floor(fontSize * (maxPillW - pillPaddingX * 2) / textW));
+      targetCtx.font = `600 ${fontSize}px ${fontStack}`;
+      textW = targetCtx.measureText(text).width;
+    }
+
+    const pillPaddingY = Math.round(fontSize * 0.45);
+    const pillW = Math.min(maxPillW, textW + pillPaddingX * 2);
+    const pillH = Math.round(fontSize * 1.25) + pillPaddingY * 2;
+    const pillX = (targetWidth - pillW) / 2;
     let pillY;
 
     if (state.captionPosition === 'top-center') {
-      pillY = 48;
+      pillY = Math.round(targetHeight * 0.04);
     } else if (state.captionPosition === 'lower-third') {
-      pillY = targetHeight * 0.72;
+      pillY = Math.round(targetHeight * 0.72);
     } else {
-      // bottom-center
-      pillY = targetHeight - pillH - 64;
-    }
-
-    // Draw pill background
-    targetCtx.save();
-    if (state.captionStyle === 'gold') {
-      const grad = targetCtx.createLinearGradient(pillX, pillY, pillX + pillW, pillY);
-      grad.addColorStop(0, '#f59e0b');
-      grad.addColorStop(1, '#d97706');
-      targetCtx.fillStyle = grad;
-      targetCtx.shadowColor = 'rgba(0,0,0,0.4)';
-      targetCtx.shadowBlur = 12;
-      targetCtx.shadowOffsetY = 4;
-    } else if (state.captionStyle === 'clean') {
-      targetCtx.fillStyle = 'transparent';
-    } else {
-      // Dark Glass Pill
-      targetCtx.fillStyle = 'rgba(15, 23, 42, 0.75)';
-      targetCtx.shadowColor = 'rgba(0,0,0,0.5)';
-      targetCtx.shadowBlur = 16;
-      targetCtx.shadowOffsetY = 4;
+      // bottom-center: sits just above the official overlay's bottom brand band
+      pillY = targetHeight - pillH - Math.round(targetHeight * 0.145);
     }
 
     if (state.captionStyle !== 'clean') {
-      // Rounded pill with cross-browser compatibility
+      targetCtx.save();
+      if (state.captionStyle === 'gold') {
+        const grad = targetCtx.createLinearGradient(pillX, pillY, pillX + pillW, pillY);
+        grad.addColorStop(0, '#f59e0b');
+        grad.addColorStop(1, '#d97706');
+        targetCtx.fillStyle = grad;
+        targetCtx.shadowColor = 'rgba(0,0,0,0.4)';
+        targetCtx.shadowBlur = 12 * unit;
+        targetCtx.shadowOffsetY = 4 * unit;
+      } else {
+        // Dark Glass Pill
+        targetCtx.fillStyle = 'rgba(15, 23, 42, 0.75)';
+        targetCtx.shadowColor = 'rgba(0,0,0,0.5)';
+        targetCtx.shadowBlur = 16 * unit;
+        targetCtx.shadowOffsetY = 4 * unit;
+      }
+
       const radius = pillH / 2;
       targetCtx.beginPath();
       if (typeof targetCtx.roundRect === 'function') {
         targetCtx.roundRect(pillX, pillY, pillW, pillH, radius);
       } else {
         targetCtx.moveTo(pillX + radius, pillY);
-        targetCtx.lineTo(pillX + pillW - radius, pillY);
-        targetCtx.quadraticCurveTo(pillX + pillW, pillY, pillX + pillW, pillY + radius);
-        targetCtx.lineTo(pillX + pillW, pillY + pillH - radius);
-        targetCtx.quadraticCurveTo(pillX + pillW, pillY + pillH, pillX + pillW - radius, pillY + pillH);
-        targetCtx.lineTo(pillX + radius, pillY + pillH);
-        targetCtx.quadraticCurveTo(pillX, pillY + pillH, pillX, pillY + pillH - radius);
-        targetCtx.lineTo(pillX, pillY + radius);
-        targetCtx.quadraticCurveTo(pillX, pillY, pillX + radius, pillY);
+        targetCtx.arcTo(pillX + pillW, pillY, pillX + pillW, pillY + pillH, radius);
+        targetCtx.arcTo(pillX + pillW, pillY + pillH, pillX, pillY + pillH, radius);
+        targetCtx.arcTo(pillX, pillY + pillH, pillX, pillY, radius);
+        targetCtx.arcTo(pillX, pillY, pillX + pillW, pillY, radius);
         targetCtx.closePath();
       }
       targetCtx.fill();
 
-      // Border outline
-      targetCtx.lineWidth = 1.5;
+      // Border outline (no shadow on the stroke)
+      targetCtx.shadowColor = 'transparent';
+      targetCtx.lineWidth = Math.max(1, 1.5 * unit);
       targetCtx.strokeStyle = state.captionStyle === 'gold' ? '#fbbf24' : 'rgba(255,255,255,0.25)';
       targetCtx.stroke();
+      targetCtx.restore();
     }
-    targetCtx.restore();
 
     // Draw Text
     targetCtx.fillStyle = state.captionStyle === 'gold' ? '#0f172a' : '#ffffff';
+    if (state.captionStyle === 'clean') {
+      // No pill behind it, so give the text a shadow to stay readable on any photo
+      targetCtx.shadowColor = 'rgba(0,0,0,0.75)';
+      targetCtx.shadowBlur = 8 * unit;
+      targetCtx.shadowOffsetY = 2 * unit;
+    }
     targetCtx.textAlign = 'center';
     targetCtx.textBaseline = 'middle';
-    targetCtx.fillText(text, pillX + pillW / 2, pillY + pillH / 2 + 1);
+    targetCtx.fillText(text, pillX + pillW / 2, pillY + pillH / 2 + 1, maxPillW);
 
     targetCtx.restore();
   }
@@ -2069,6 +2611,9 @@
     if (!recChoice) {
       throw new Error('Video recording is not supported in this browser.');
     }
+    if (typeof HTMLCanvasElement.prototype.captureStream !== 'function') {
+      throw new Error('Canvas recording (captureStream) is not supported in this browser.');
+    }
 
     const exportCanvas = document.createElement('canvas');
     exportCanvas.width = config.width;
@@ -2076,15 +2621,16 @@
     const expCtx = exportCanvas.getContext('2d');
 
     const expVideo = document.createElement('video');
-    expVideo.src = mediaItem.srcUrl;
     expVideo.loop = false;
     expVideo.muted = false;
     expVideo.playsInline = true;
-    expVideo.crossOrigin = 'anonymous';
+    expVideo.preload = 'auto';
+    expVideo.src = mediaItem.srcUrl;
 
     await new Promise((resolve, reject) => {
-      expVideo.onloadeddata = () => resolve();
-      expVideo.onerror = () => reject(new Error('Failed to load video for export'));
+      const timer = setTimeout(() => reject(new Error('Timed out loading video for export')), 15000);
+      expVideo.onloadeddata = () => { clearTimeout(timer); resolve(); };
+      expVideo.onerror = () => { clearTimeout(timer); reject(new Error('Failed to load video for export')); };
       expVideo.load();
     });
 
@@ -2096,9 +2642,12 @@
       const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
       if (AudioContextCtor) {
         audioCtx = new AudioContextCtor();
+        if (audioCtx.state === 'suspended') {
+          await audioCtx.resume().catch(() => {});
+        }
         const source = audioCtx.createMediaElementSource(expVideo);
         const dest = audioCtx.createMediaStreamDestination();
-        source.connect(dest);
+        source.connect(dest); // routed only to the recorder, so export is silent
         dest.stream.getAudioTracks().forEach(t => tracks.push(t));
       }
     } catch (audioErr) {
@@ -2106,7 +2655,7 @@
     }
 
     const combinedStream = new MediaStream(tracks);
-    const recOptions = { videoBitsPerSecond: 6000000 };
+    const recOptions = { videoBitsPerSecond: 8000000 };
     if (recChoice.mime) recOptions.mimeType = recChoice.mime;
 
     const recorder = new MediaRecorder(combinedStream, recOptions);
@@ -2115,60 +2664,139 @@
       if (e.data && e.data.size > 0) chunks.push(e.data);
     };
 
-    const finishedPromise = new Promise((resolve) => {
+    let stopped = false;
+    let frameHandle = null;
+    let safetyTimer = null;
+    const useVFC = typeof expVideo.requestVideoFrameCallback === 'function';
+
+    const cleanup = () => {
+      if (frameHandle !== null) {
+        if (useVFC) expVideo.cancelVideoFrameCallback(frameHandle);
+        else cancelAnimationFrame(frameHandle);
+        frameHandle = null;
+      }
+      clearTimeout(safetyTimer);
+      combinedStream.getTracks().forEach(t => t.stop());
+      if (audioCtx) audioCtx.close().catch(() => {});
+      expVideo.pause();
+      expVideo.removeAttribute('src');
+      expVideo.load();
+    };
+
+    const finishedPromise = new Promise((resolve, reject) => {
       recorder.onstop = () => {
-        if (audioCtx) {
-          audioCtx.close().catch(() => {});
+        const finalType = (recorder.mimeType || recChoice.mime || 'video/webm').split(';')[0];
+        cleanup();
+        if (!chunks.length) {
+          reject(new Error('Recorder produced no data'));
+          return;
         }
-        const finalType = recChoice.mime || 'video/webm';
         resolve({
           blob: new Blob(chunks, { type: finalType }),
-          ext: recChoice.ext
+          ext: finalType.includes('mp4') ? 'mp4' : 'webm'
         });
+      };
+      recorder.onerror = (ev) => {
+        cleanup();
+        reject(new Error((ev && ev.error && ev.error.message) || 'Recording failed'));
       };
     });
 
+    const stopRecording = () => {
+      if (stopped) return;
+      stopped = true;
+      renderItemToContext(expCtx, mediaItem, watermarkCode, config.width, config.height, expVideo);
+      if (recorder.state !== 'inactive') recorder.stop();
+    };
+
+    // Draw every decoded video frame (requestVideoFrameCallback when available)
+    const pump = () => {
+      if (stopped) return;
+      renderItemToContext(expCtx, mediaItem, watermarkCode, config.width, config.height, expVideo);
+      if (onProgress && expVideo.duration > 0 && isFinite(expVideo.duration)) {
+        onProgress(expVideo.currentTime / expVideo.duration, expVideo.currentTime, expVideo.duration);
+      }
+      if (!expVideo.ended) {
+        frameHandle = useVFC ? expVideo.requestVideoFrameCallback(pump) : requestAnimationFrame(pump);
+      }
+    };
+
+    expVideo.onended = stopRecording;
+    expVideo.onerror = () => stopRecording();
+
     expVideo.currentTime = 0;
     renderItemToContext(expCtx, mediaItem, watermarkCode, config.width, config.height, expVideo);
-
     recorder.start(250);
-    let drawRaf = null;
-    const renderLoop = () => {
-      if (!expVideo.paused && !expVideo.ended) {
-        renderItemToContext(expCtx, mediaItem, watermarkCode, config.width, config.height, expVideo);
-        if (onProgress && expVideo.duration > 0) {
-          onProgress(expVideo.currentTime / expVideo.duration, expVideo.currentTime, expVideo.duration);
-        }
-        drawRaf = requestAnimationFrame(renderLoop);
-      }
-    };
 
-    expVideo.onended = () => {
-      if (drawRaf) cancelAnimationFrame(drawRaf);
-      renderItemToContext(expCtx, mediaItem, watermarkCode, config.width, config.height, expVideo);
-      if (recorder.state !== 'inactive') {
-        recorder.stop();
-      }
-    };
+    try {
+      await expVideo.play();
+    } catch (playErr) {
+      stopped = true;
+      if (recorder.state !== 'inactive') recorder.stop();
+      await finishedPromise.catch(() => {});
+      throw new Error(`Could not play video for export (${playErr.message || playErr})`);
+    }
 
-    await expVideo.play();
-    drawRaf = requestAnimationFrame(renderLoop);
+    // Safety net: never hang forever if 'ended' doesn't fire
+    const durMs = isFinite(expVideo.duration) && expVideo.duration > 0 ? expVideo.duration * 1000 : 10 * 60 * 1000;
+    safetyTimer = setTimeout(stopRecording, durMs * 1.5 + 10000);
 
-    const result = await finishedPromise;
-    expVideo.removeAttribute('src');
-    expVideo.load();
-    return result;
+    pump();
+    return finishedPromise;
+  }
+
+  // Encode a canvas in the chosen export format. JPEG has no alpha, so
+  // transparent areas are flattened onto white instead of turning black.
+  function exportCanvasBlob(canvas, mime) {
+    if (mime === 'image/jpeg') {
+      const flat = document.createElement('canvas');
+      flat.width = canvas.width;
+      flat.height = canvas.height;
+      const fctx = flat.getContext('2d');
+      fctx.fillStyle = '#ffffff';
+      fctx.fillRect(0, 0, flat.width, flat.height);
+      fctx.drawImage(canvas, 0, 0);
+      return canvasToBlob(flat, mime, 0.95);
+    }
+    return canvasToBlob(canvas, mime, 0.95);
+  }
+
+  function buildExportFilename(item, ratioTag, watermarkCode, ext) {
+    const wmTag = watermarkCode ? `_${watermarkCode}` : '';
+    return sanitizeFilename(`${item.name}_${ratioTag}${wmTag}`) + `.${ext}`;
+  }
+
+  function openProgressDialog(title) {
+    state.isExporting = true;
+    setExportButtonsDisabled(true);
+    const titleEl = document.getElementById('dialogTitle');
+    if (titleEl) titleEl.textContent = title;
+    elements.progressBarFill.style.width = '0%';
+    elements.progressStatusText.textContent = 'Preparing exports...';
+    if (!elements.progressDialog.open) elements.progressDialog.showModal();
+  }
+
+  function closeProgressDialog() {
+    state.isExporting = false;
+    setExportButtonsDisabled(false);
+    if (elements.progressDialog.open) elements.progressDialog.close();
+  }
+
+  function setExportButtonsDisabled(disabled) {
+    const hasItems = state.photos.length > 0;
+    [elements.downloadCurrentBtn, elements.batchExportBtn, elements.copyClipboardBtn].forEach(btn => {
+      if (btn) btn.disabled = disabled || !hasItems;
+    });
   }
 
   async function downloadCurrentPhoto() {
     const media = getActivePhoto();
-    if (!media) return;
+    if (!media || state.isExporting) return;
 
     const config = CONFIG.ratios[state.currentRatio] || CONFIG.ratios['4:5'];
     const ratioTag = state.currentRatio.replace(':', 'x');
     const activeIdx = Math.max(0, state.activePhotoIndex);
     const watermarkCode = state.enableWatermark ? getWatermarkCodeForIndex(activeIdx) : '';
-    const watermarkTag = watermarkCode ? `_${watermarkCode}` : '';
 
     if (media.mediaType === 'video') {
       // Pause live preview during export so resources focus on recording
@@ -2178,9 +2806,8 @@
         updateVideoPlayerUI(media);
       }
 
-      elements.progressDialog.showModal();
-      elements.progressBarFill.style.width = '0%';
-      elements.progressStatusText.textContent = `Rendering video: ${media.name}...`;
+      openProgressDialog('Exporting Video...');
+      elements.progressStatusText.textContent = `Rendering video: ${media.name}... (keep this tab visible)`;
 
       try {
         const { blob, ext } = await exportVideoToBlob(
@@ -2190,35 +2817,42 @@
           (ratioDone, currSec, totalSec) => {
             const pct = Math.min(99, Math.round(ratioDone * 100));
             elements.progressBarFill.style.width = `${pct}%`;
-            elements.progressStatusText.textContent = `Recording video (${pct}%): ${formatDuration(currSec)} / ${formatDuration(totalSec)}`;
+            elements.progressStatusText.textContent = `Recording video (${pct}%): ${formatDuration(currSec)} / ${formatDuration(totalSec)} — keep this tab visible`;
           }
         );
         elements.progressBarFill.style.width = '100%';
-        const filename = `${media.name}_${ratioTag}${watermarkTag}.${ext}`;
+        const filename = buildExportFilename(media, ratioTag, watermarkCode, ext);
         triggerBlobDownload(blob, filename);
-        elements.progressDialog.close();
         showToast(`Downloaded Video: ${filename}`);
       } catch (err) {
         console.error(err);
-        elements.progressDialog.close();
         showToast(`Video export failed: ${err.message}`);
+      } finally {
+        closeProgressDialog();
+        renderCanvas();
       }
       return;
     }
 
-    const mime = getMimeType();
-    const ext = getFileExtension();
-    const filename = `${media.name}_${ratioTag}${watermarkTag}.${ext}`;
-
-    const dataUrl = elements.mainCanvas.toDataURL(mime, 0.95);
-    triggerDownload(dataUrl, filename);
-    showToast(`Downloaded: ${filename}`);
+    try {
+      const mime = getMimeType();
+      const ext = getFileExtension();
+      const filename = buildExportFilename(media, ratioTag, watermarkCode, ext);
+      renderCanvas();
+      const blob = await exportCanvasBlob(elements.mainCanvas, mime);
+      triggerBlobDownload(blob, filename);
+      showToast(`Downloaded: ${filename}`);
+    } catch (err) {
+      console.error(err);
+      showToast(`Download failed: ${err.message}`);
+    }
   }
 
   function triggerDownload(url, filename) {
     const link = document.createElement('a');
     link.download = filename;
     link.href = url;
+    link.rel = 'noopener';
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -2227,12 +2861,12 @@
   function triggerBlobDownload(blob, filename) {
     const url = URL.createObjectURL(blob);
     triggerDownload(url, filename);
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
   }
 
   // --- Batch Export All Photos & Videos (ZIP or Direct) ---
   async function batchExportAll() {
-    if (state.photos.length === 0) return;
+    if (state.photos.length === 0 || state.isExporting) return;
 
     const activePrev = getActivePhoto();
     if (activePrev && activePrev.mediaType === 'video' && activePrev.video && !activePrev.video.paused) {
@@ -2245,83 +2879,97 @@
     const mime = getMimeType();
     const ext = getFileExtension();
     const ratioTag = state.currentRatio.replace(':', 'x');
-    const total = state.photos.length;
-    const isZipMode = state.batchExportMode === 'zip' && typeof JSZip !== 'undefined';
+    const items = state.photos.slice(); // snapshot: queue edits mid-export can't shift indexes
+    const total = items.length;
+    const wantZip = state.batchExportMode === 'zip';
+    const isZipMode = wantZip && typeof JSZip !== 'undefined';
+    if (wantZip && !isZipMode) {
+      showToast('ZIP library missing — downloading files individually instead');
+    }
 
-    elements.progressDialog.showModal();
+    openProgressDialog(`Exporting ${total} item${total > 1 ? 's' : ''}...`);
 
     const offscreen = document.createElement('canvas');
     offscreen.width = config.width;
     offscreen.height = config.height;
     const offCtx = offscreen.getContext('2d');
 
-    let zip = null;
-    if (isZipMode) {
-      zip = new JSZip();
-    }
+    const zip = isZipMode ? new JSZip() : null;
+    const usedNames = new Set();
+    let exported = 0;
+    const failures = [];
 
-    for (let i = 0; i < total; i++) {
-      const item = state.photos[i];
-      const basePct = (i / total) * 100;
-      elements.progressBarFill.style.width = `${Math.round(basePct)}%`;
-      elements.progressStatusText.textContent = `Processing ${i + 1} of ${total}: ${item.name}...`;
+    try {
+      for (let i = 0; i < total; i++) {
+        const item = items[i];
+        const basePct = (i / total) * 100;
+        elements.progressBarFill.style.width = `${Math.round(basePct)}%`;
+        elements.progressStatusText.textContent = `Processing ${i + 1} of ${total}: ${item.name}...`;
+        // Let the progress UI paint between items
+        await new Promise(r => setTimeout(r, 0));
 
-      const watermarkCode = state.enableWatermark ? getWatermarkCodeForIndex(i) : '';
-      const watermarkTag = watermarkCode ? `_${watermarkCode}` : '';
+        const watermarkCode = state.enableWatermark ? getWatermarkCodeForIndex(i) : '';
 
-      if (item.mediaType === 'video') {
         try {
-          const { blob, ext: vidExt } = await exportVideoToBlob(
-            item,
-            watermarkCode,
-            config,
-            (vidPct) => {
-              const overall = Math.round(((i + vidPct) / total) * 100);
-              elements.progressBarFill.style.width = `${overall}%`;
-              elements.progressStatusText.textContent = `Recording video ${i + 1}/${total} (${Math.round(vidPct * 100)}%): ${item.name}`;
-            }
-          );
-          const vidFilename = `${item.name}_${ratioTag}${watermarkTag}.${vidExt}`;
-          if (isZipMode) {
-            zip.file(vidFilename, blob);
+          let blob;
+          let filename;
+          if (item.mediaType === 'video') {
+            const res = await exportVideoToBlob(
+              item,
+              watermarkCode,
+              config,
+              (vidPct) => {
+                const overall = Math.round(((i + vidPct) / total) * 100);
+                elements.progressBarFill.style.width = `${overall}%`;
+                elements.progressStatusText.textContent = `Recording video ${i + 1}/${total} (${Math.round(vidPct * 100)}%): ${item.name} — keep this tab visible`;
+              }
+            );
+            blob = res.blob;
+            filename = buildExportFilename(item, ratioTag, watermarkCode, res.ext);
           } else {
-            triggerBlobDownload(blob, vidFilename);
-            await new Promise(resolve => setTimeout(resolve, 350));
+            renderItemToContext(offCtx, item, watermarkCode, config.width, config.height);
+            blob = await exportCanvasBlob(offscreen, mime);
+            filename = buildExportFilename(item, ratioTag, watermarkCode, ext);
           }
-        } catch (vidErr) {
-          console.error('Batch video error:', vidErr);
-          showToast(`Skipped video ${item.name}: ${vidErr.message}`);
-        }
-      } else {
-        renderItemToContext(offCtx, item, watermarkCode, config.width, config.height);
-        const imgFilename = `${item.name}_${ratioTag}${watermarkTag}.${ext}`;
 
-        if (isZipMode) {
-          const dataUrl = offscreen.toDataURL(mime, 0.95);
-          const base64Data = dataUrl.split(',')[1];
-          zip.file(imgFilename, base64Data, { base64: true });
-        } else {
-          const dataUrl = offscreen.toDataURL(mime, 0.95);
-          triggerDownload(dataUrl, imgFilename);
-          await new Promise(resolve => setTimeout(resolve, 350));
+          filename = makeUniqueName(filename, usedNames);
+          if (isZipMode) {
+            zip.file(filename, blob);
+          } else {
+            triggerBlobDownload(blob, filename);
+            await new Promise(resolve => setTimeout(resolve, 400));
+          }
+          exported++;
+        } catch (itemErr) {
+          console.error('Batch export error:', item.name, itemErr);
+          failures.push(item.name);
         }
+        elements.progressBarFill.style.width = `${Math.round(((i + 1) / total) * 100)}%`;
       }
-      elements.progressBarFill.style.width = `${Math.round(((i + 1) / total) * 100)}%`;
-    }
 
-    if (isZipMode) {
-      elements.progressStatusText.textContent = 'Compressing into ZIP bundle...';
-      const zipBlob = await zip.generateAsync({ type: 'blob' });
-      const dateStr = state.watermarkDate || getTodayDDMMYY();
-      const zipFilename = `SuperWomen_Media_${ratioTag}_${dateStr}.zip`;
-      triggerBlobDownload(zipBlob, zipFilename);
-    }
+      if (isZipMode && exported > 0) {
+        elements.progressStatusText.textContent = 'Compressing into ZIP bundle...';
+        // Images/videos are already compressed; STORE is much faster with same size
+        const zipBlob = await zip.generateAsync({ type: 'blob', compression: 'STORE' }, (meta) => {
+          elements.progressBarFill.style.width = `${Math.round(meta.percent)}%`;
+        });
+        const dateStr = sanitizeFilename(state.watermarkDate || getTodayDDMMYY());
+        const zipFilename = `SuperWomen_Media_${ratioTag}_${dateStr}.zip`;
+        triggerBlobDownload(zipBlob, zipFilename);
+      }
 
-    elements.progressStatusText.textContent = 'All items exported successfully!';
-    setTimeout(() => {
-      elements.progressDialog.close();
-      showToast(isZipMode ? `Exported all ${total} items in a single ZIP!` : `Exported all ${total} items!`);
-    }, 600);
+      if (failures.length) {
+        showToast(`Exported ${exported}/${total}. Failed: ${failures.slice(0, 3).join(', ')}${failures.length > 3 ? '…' : ''}`);
+      } else {
+        showToast(isZipMode ? `Exported all ${total} items in a single ZIP!` : `Exported all ${total} items!`);
+      }
+    } catch (err) {
+      console.error('Batch export failed:', err);
+      showToast(`Export failed: ${err.message}`);
+    } finally {
+      closeProgressDialog();
+      renderCanvas();
+    }
   }
 
   // --- Toast Notification Helper ---
