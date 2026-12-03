@@ -157,8 +157,10 @@
     enableWatermark: true,
     watermarkPreset: 'sm_superwoman',
     customWatermarkPrefix: 'YENOH-PB-01',
+    watermarkPlacement: 'bottom-left',
     watermarkDate: getTodayDDMMYY(),
     watermarkStartSno: 1,
+    snoCounters: {},
     watermarkOpacity: 0.45,
 
     // Caption Badge State
@@ -188,6 +190,8 @@
   const elements = {
     // Header & Global
     html: document.documentElement,
+    undoBtn: document.getElementById('undoBtn'),
+    redoBtn: document.getElementById('redoBtn'),
     themeToggleBtn: document.getElementById('themeToggleBtn'),
     batchExportBtn: document.getElementById('batchExportBtn'),
     copyClipboardBtn: document.getElementById('copyClipboardBtn'),
@@ -197,19 +201,25 @@
     
     // Upload & Queue
     fileInput: document.getElementById('fileInput'),
+    zipFileInput: document.getElementById('zipFileInput'),
     dropZone: document.getElementById('dropZone'),
     selectFilesBtn: document.getElementById('selectFilesBtn'),
+    uploadZipBtn: document.getElementById('uploadZipBtn'),
     queueContainer: document.getElementById('queueContainer'),
     queueList: document.getElementById('queueList'),
     queueCount: document.getElementById('queueCount'),
+    clearAllBtn: document.getElementById('clearAllBtn'),
 
     // Watermark Elements
     enableWatermarkCheck: document.getElementById('enableWatermarkCheck'),
     watermarkPresetSelect: document.getElementById('watermarkPresetSelect'),
     customWatermarkGroup: document.getElementById('customWatermarkGroup'),
     customWatermarkInput: document.getElementById('customWatermarkInput'),
+    watermarkPlacementSelect: document.getElementById('watermarkPlacementSelect'),
     watermarkDateInput: document.getElementById('watermarkDateInput'),
     watermarkStartSnoInput: document.getElementById('watermarkStartSnoInput'),
+    renumberQueueBtn: document.getElementById('renumberQueueBtn'),
+    resetSnoBtn: document.getElementById('resetSnoBtn'),
     watermarkOpacitySlider: document.getElementById('watermarkOpacitySlider'),
     watermarkOpacityValue: document.getElementById('watermarkOpacityValue'),
     watermarkPreviewBadge: document.getElementById('watermarkPreviewBadge'),
@@ -291,29 +301,326 @@
 
   const ctx = elements.mainCanvas.getContext('2d');
 
-  // --- Watermark Code Generator ---
+  // --- Undo / Redo History Engine (Ctrl+Z / Ctrl+Y) ---
+  const MAX_HISTORY = 40;
+  const undoStack = [];
+  const redoStack = [];
+  const mediaResourceRegistry = new Map();
+  let pendingDebouncedHistory = null;
+  let pendingPointerSnapshot = null;
+
+  function registerMediaResource(item) {
+    if (!item || !item.id) return;
+    mediaResourceRegistry.set(item.id, { srcUrl: item.srcUrl, video: item.video });
+  }
+
+  function snapshotSignature(s) {
+    return JSON.stringify({
+      r: s.currentRatio,
+      a: s.activePhotoIndex,
+      ov: s.activeOverlayId,
+      so: s.showOverlay,
+      oo: s.overlayOpacity,
+      ew: s.enableWatermark,
+      wp: s.watermarkPreset,
+      cp: s.customWatermarkPrefix,
+      wpl: s.watermarkPlacement,
+      wd: s.watermarkDate,
+      ws: s.watermarkStartSno,
+      sc: s.snoCounters,
+      wo: s.watermarkOpacity,
+      ec: s.enableCaption,
+      ct: s.captionText,
+      cpos: s.captionPosition,
+      cs: s.captionStyle,
+      fd: s.framingDefaults,
+      p: s.photos.map(p => [
+        p.id, p.sno, p.scale, p.panX, p.panY, p.rotation, p.flipH,
+        p.bgType, p.framingMode, p.frostedStyle, p.blurRadius, p.edgeStyle
+      ])
+    });
+  }
+
+  function captureSnapshot(label = 'Edit') {
+    const snap = {
+      label: label,
+      currentRatio: state.currentRatio,
+      activePhotoIndex: state.activePhotoIndex,
+      activeOverlayId: Object.assign({}, state.activeOverlayId),
+      showOverlay: state.showOverlay,
+      overlayOpacity: state.overlayOpacity,
+      enableWatermark: state.enableWatermark,
+      watermarkPreset: state.watermarkPreset,
+      customWatermarkPrefix: state.customWatermarkPrefix,
+      watermarkPlacement: state.watermarkPlacement,
+      watermarkDate: state.watermarkDate,
+      watermarkStartSno: state.watermarkStartSno,
+      snoCounters: Object.assign({}, state.snoCounters),
+      watermarkOpacity: state.watermarkOpacity,
+      enableCaption: state.enableCaption,
+      captionText: state.captionText,
+      captionPosition: state.captionPosition,
+      captionStyle: state.captionStyle,
+      framingDefaults: Object.assign({}, state.framingDefaults),
+      photos: state.photos.map(p => Object.assign({}, p))
+    };
+    snap.signature = snapshotSignature(snap);
+    return snap;
+  }
+
+  function cleanupUnreferencedMedia() {
+    if (mediaResourceRegistry.size === 0) return;
+    const activeIds = new Set();
+    state.photos.forEach(p => activeIds.add(p.id));
+    undoStack.forEach(s => s.photos.forEach(p => activeIds.add(p.id)));
+    redoStack.forEach(s => s.photos.forEach(p => activeIds.add(p.id)));
+    if (pendingDebouncedHistory) {
+      pendingDebouncedHistory.snapshot.photos.forEach(p => activeIds.add(p.id));
+    }
+    if (pendingPointerSnapshot) {
+      pendingPointerSnapshot.photos.forEach(p => activeIds.add(p.id));
+    }
+
+    for (const [id, res] of mediaResourceRegistry.entries()) {
+      if (!activeIds.has(id)) {
+        if (res.video) {
+          res.video.pause();
+          res.video.removeAttribute('src');
+          res.video.load();
+        }
+        if (res.srcUrl && res.srcUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(res.srcUrl);
+        }
+        mediaResourceRegistry.delete(id);
+      }
+    }
+  }
+
+  function updateHistoryButtonsUI() {
+    if (elements.undoBtn) {
+      elements.undoBtn.disabled = state.isExporting || undoStack.length === 0;
+      elements.undoBtn.title = undoStack.length > 0
+        ? `Undo: ${undoStack[undoStack.length - 1].label} (Ctrl+Z)`
+        : 'Undo (Ctrl+Z)';
+    }
+    if (elements.redoBtn) {
+      elements.redoBtn.disabled = state.isExporting || redoStack.length === 0;
+      elements.redoBtn.title = redoStack.length > 0
+        ? `Redo: ${redoStack[redoStack.length - 1].label} (Ctrl+Y)`
+        : 'Redo (Ctrl+Y / Ctrl+Shift+Z)';
+    }
+  }
+
+  function pushSnapshotIfChanged(beforeSnap) {
+    if (!beforeSnap) return;
+    const nowSig = snapshotSignature(captureSnapshot());
+    if (beforeSnap.signature === nowSig) return;
+    undoStack.push(beforeSnap);
+    if (undoStack.length > MAX_HISTORY) {
+      undoStack.shift();
+    }
+    redoStack.length = 0;
+    cleanupUnreferencedMedia();
+    updateHistoryButtonsUI();
+  }
+
+  function flushPendingHistory() {
+    if (!pendingDebouncedHistory) return;
+    const { snapshot, timer } = pendingDebouncedHistory;
+    clearTimeout(timer);
+    pendingDebouncedHistory = null;
+    pushSnapshotIfChanged(snapshot);
+  }
+
+  function touchDebouncedHistory(label) {
+    if (!pendingDebouncedHistory) {
+      pendingDebouncedHistory = {
+        label: label,
+        snapshot: captureSnapshot(label),
+        timer: null
+      };
+    }
+    clearTimeout(pendingDebouncedHistory.timer);
+    pendingDebouncedHistory.timer = setTimeout(flushPendingHistory, 550);
+  }
+
+  function runWithHistory(label, mutator) {
+    flushPendingHistory();
+    const before = captureSnapshot(label);
+    mutator();
+    pushSnapshotIfChanged(before);
+  }
+
+  function restoreSnapshot(snap) {
+    const prev = getActivePhoto();
+    if (prev && prev.mediaType === 'video' && prev.video) {
+      prev.video.pause();
+    }
+    stopVideoPreviewLoop();
+
+    state.currentRatio = snap.currentRatio;
+    state.activePhotoIndex = snap.activePhotoIndex;
+    state.activeOverlayId = Object.assign({}, snap.activeOverlayId);
+    state.showOverlay = snap.showOverlay;
+    state.overlayOpacity = snap.overlayOpacity;
+    state.enableWatermark = snap.enableWatermark;
+    state.watermarkPreset = snap.watermarkPreset;
+    state.customWatermarkPrefix = snap.customWatermarkPrefix;
+    state.watermarkPlacement = snap.watermarkPlacement || 'bottom-left';
+    state.watermarkDate = snap.watermarkDate;
+    state.watermarkStartSno = snap.watermarkStartSno;
+    state.snoCounters = Object.assign({}, snap.snoCounters || {});
+    state.watermarkOpacity = snap.watermarkOpacity;
+    state.enableCaption = snap.enableCaption;
+    state.captionText = snap.captionText;
+    state.captionPosition = snap.captionPosition;
+    state.captionStyle = snap.captionStyle;
+    state.framingDefaults = Object.assign({}, snap.framingDefaults);
+    state.photos = snap.photos.map(p => Object.assign({}, p));
+
+    syncGlobalControlsFromState();
+    updateRatioUI();
+    updateOverlaysUI();
+    const active = getActivePhoto();
+    if (active) {
+      syncControlsToPhoto(active);
+    }
+    updateQueueUI();
+    updateWatermarkPreviewUI();
+    updateVideoPlayerUI(active);
+    renderCanvas();
+    saveSettings();
+    updateHistoryButtonsUI();
+  }
+
+  function undo() {
+    if (state.isExporting) return;
+    flushPendingHistory();
+    if (undoStack.length === 0) return;
+    const target = undoStack.pop();
+    const current = captureSnapshot(target.label);
+    redoStack.push(current);
+    restoreSnapshot(target);
+    showToast(`Undid: ${target.label}`);
+  }
+
+  function redo() {
+    if (state.isExporting) return;
+    flushPendingHistory();
+    if (redoStack.length === 0) return;
+    const target = redoStack.pop();
+    const current = captureSnapshot(target.label);
+    undoStack.push(current);
+    restoreSnapshot(target);
+    showToast(`Redid: ${target.label}`);
+  }
+
+  // --- Watermark Code & Persistent Non-Repeating Serial Generator ---
   function formatSno(num) {
-    return String(num).padStart(3, '0');
+    return String(Math.max(1, parseInt(num, 10) || 1)).padStart(3, '0');
+  }
+
+  function getActiveWatermarkPrefix() {
+    if (state.watermarkPreset === 'custom') {
+      return state.customWatermarkPrefix || CONFIG.watermarkPresets.custom.prefix;
+    }
+    const preset = CONFIG.watermarkPresets[state.watermarkPreset] || CONFIG.watermarkPresets.sm_superwoman;
+    return preset.prefix;
+  }
+
+  function getCurrentCounterKey() {
+    const dateStr = state.watermarkDate || getTodayDDMMYY();
+    return `${getActiveWatermarkPrefix()}|${dateStr}`;
+  }
+
+  function getNextSnoForCurrentKey() {
+    const key = getCurrentCounterKey();
+    return Math.max(1, parseInt(state.snoCounters[key], 10) || 1);
+  }
+
+  function syncNextSnoUI() {
+    const nextVal = getNextSnoForCurrentKey();
+    state.watermarkStartSno = nextVal;
+    if (elements.watermarkStartSnoInput) {
+      elements.watermarkStartSnoInput.value = nextVal;
+    }
+  }
+
+  function setNextSnoForCurrentKey(val) {
+    const key = getCurrentCounterKey();
+    const cleaned = clamp(parseInt(val, 10) || 1, 1, 99999);
+    state.snoCounters[key] = cleaned;
+    state.watermarkStartSno = cleaned;
+    if (elements.watermarkStartSnoInput) {
+      elements.watermarkStartSnoInput.value = cleaned;
+    }
+    saveSettings();
+  }
+
+  function allocateNextSno() {
+    const key = getCurrentCounterKey();
+    const allocated = Math.max(1, parseInt(state.snoCounters[key], 10) || 1);
+    state.snoCounters[key] = allocated + 1;
+    state.watermarkStartSno = allocated + 1;
+    if (elements.watermarkStartSnoInput) {
+      elements.watermarkStartSnoInput.value = allocated + 1;
+    }
+    saveSettings();
+    return allocated;
+  }
+
+  function markSnoUsed(snoNum) {
+    const num = parseInt(snoNum, 10);
+    if (!num || num < 1) return;
+    const key = getCurrentCounterKey();
+    const currentNext = Math.max(1, parseInt(state.snoCounters[key], 10) || 1);
+    if (num >= currentNext) {
+      state.snoCounters[key] = num + 1;
+      state.watermarkStartSno = num + 1;
+      if (elements.watermarkStartSnoInput) {
+        elements.watermarkStartSnoInput.value = num + 1;
+      }
+      saveSettings();
+    }
+  }
+
+  // Ensures switching presets/dates never reuses an SNO already consumed by that campaign/date
+  function preventQueueSnoCollisions() {
+    const nextMin = getNextSnoForCurrentKey();
+    state.photos.forEach(p => {
+      if (!p.sno || p.sno < nextMin) {
+        p.sno = allocateNextSno();
+      }
+    });
+  }
+
+  function getWatermarkCodeForSno(snoNum) {
+    if (!state.enableWatermark) return '';
+    const dateStr = state.watermarkDate || getTodayDDMMYY();
+    return `${getActiveWatermarkPrefix()}-${dateStr}-${formatSno(snoNum)}`;
+  }
+
+  function getWatermarkCodeForItem(item, fallbackIndex = 0) {
+    if (!state.enableWatermark) return '';
+    const sno = (item && item.sno) ? item.sno : (getNextSnoForCurrentKey() + fallbackIndex);
+    return getWatermarkCodeForSno(sno);
   }
 
   function getWatermarkCodeForIndex(index) {
     if (!state.enableWatermark) return '';
-    let prefix;
-    if (state.watermarkPreset === 'custom') {
-      prefix = state.customWatermarkPrefix || CONFIG.watermarkPresets.custom.prefix;
-    } else {
-      const preset = CONFIG.watermarkPresets[state.watermarkPreset] || CONFIG.watermarkPresets.sm_superwoman;
-      prefix = preset.prefix;
+    const item = state.photos[index];
+    if (item && item.sno) {
+      return getWatermarkCodeForSno(item.sno);
     }
-
-    const dateStr = state.watermarkDate || getTodayDDMMYY();
-    const currentSno = (parseInt(state.watermarkStartSno, 10) || 1) + index;
-    return `${prefix}-${dateStr}-${formatSno(currentSno)}`;
+    const nextVal = getNextSnoForCurrentKey();
+    return getWatermarkCodeForSno(nextVal + Math.max(0, index));
   }
 
   function updateWatermarkPreviewUI() {
-    const activeIdx = Math.max(0, state.activePhotoIndex);
-    const code = getWatermarkCodeForIndex(activeIdx);
+    const activeItem = getActivePhoto();
+    const code = activeItem
+      ? getWatermarkCodeForItem(activeItem, Math.max(0, state.activePhotoIndex))
+      : getWatermarkCodeForSno(getNextSnoForCurrentKey());
     if (elements.watermarkPreviewBadge) {
       elements.watermarkPreviewBadge.textContent = state.enableWatermark ? code : '(Watermark Disabled)';
       elements.watermarkPreviewBadge.style.opacity = state.enableWatermark ? '1' : '0.5';
@@ -388,7 +695,7 @@
 
   // --- Settings persistence (watermark, caption, export, theme) ---
   const PERSISTED_KEYS = [
-    'enableWatermark', 'watermarkPreset', 'customWatermarkPrefix', 'watermarkStartSno', 'watermarkOpacity',
+    'enableWatermark', 'watermarkPreset', 'customWatermarkPrefix', 'watermarkPlacement', 'snoCounters', 'watermarkOpacity',
     'enableCaption', 'captionText', 'captionPosition', 'captionStyle',
     'showOverlay', 'overlayOpacity', 'exportFormat', 'batchExportMode',
     'currentRatio', 'activeOverlayId', 'framingDefaults'
@@ -402,7 +709,7 @@
       if (!saved || typeof saved !== 'object') return;
       PERSISTED_KEYS.forEach(key => {
         if (!(key in saved)) return;
-        if (key === 'activeOverlayId' || key === 'framingDefaults') {
+        if (key === 'activeOverlayId' || key === 'framingDefaults' || key === 'snoCounters') {
           state[key] = Object.assign({}, state[key], saved[key]);
         } else if (key === 'currentRatio') {
           if (CONFIG.ratios[saved[key]]) state.currentRatio = saved[key];
@@ -410,6 +717,7 @@
           state[key] = saved[key];
         }
       });
+      syncNextSnoFromCounters();
     } catch (e) {
       console.warn('Could not read saved settings:', e);
     }
@@ -439,8 +747,9 @@
     setChk(elements.enableWatermarkCheck, state.enableWatermark);
     setVal(elements.watermarkPresetSelect, state.watermarkPreset);
     setVal(elements.customWatermarkInput, state.customWatermarkPrefix);
+    setVal(elements.watermarkPlacementSelect, state.watermarkPlacement || 'bottom-left');
     setVal(elements.watermarkDateInput, state.watermarkDate);
-    setVal(elements.watermarkStartSnoInput, state.watermarkStartSno);
+    setVal(elements.watermarkStartSnoInput, getNextSnoForCurrentKey());
     const wmPct = Math.round(state.watermarkOpacity * 100);
     setVal(elements.watermarkOpacitySlider, wmPct);
     if (elements.watermarkOpacityValue) elements.watermarkOpacityValue.textContent = `${wmPct}%`;
@@ -468,9 +777,13 @@
     syncFramingControls(state.framingDefaults);
   }
 
+  function syncNextSnoFromCounters() {
+    syncNextSnoUI();
+  }
+
   function toggleWatermarkFieldsUI() {
     const on = state.enableWatermark;
-    ['watermarkPresetGroup', 'watermarkConfigGrid'].forEach(id => {
+    ['watermarkPresetGroup', 'watermarkPlacementGroup', 'watermarkConfigGrid'].forEach(id => {
       const el = document.getElementById(id);
       if (el) el.style.opacity = on ? '1' : '0.5';
     });
@@ -526,6 +839,7 @@
     try {
       updateRatioUI();
       updateWatermarkPreviewUI();
+      updateHistoryButtonsUI();
       renderCanvas();
     } catch (err) {
       console.error('Error updating UI:', err);
@@ -534,6 +848,14 @@
 
   // --- Event Bindings ---
   function bindEvents() {
+    // History (Undo / Redo)
+    if (elements.undoBtn) {
+      elements.undoBtn.addEventListener('click', undo);
+    }
+    if (elements.redoBtn) {
+      elements.redoBtn.addEventListener('click', redo);
+    }
+
     // Theme toggle
     if (elements.themeToggleBtn) {
       elements.themeToggleBtn.addEventListener('click', toggleTheme);
@@ -542,11 +864,13 @@
     // Ratio Switcher
     elements.ratioInputs.forEach(input => {
       input.addEventListener('change', (e) => {
-        state.currentRatio = e.target.value;
-        updateRatioUI();
-        updateOverlaysUI();
-        renderCanvas();
-        saveSettings();
+        runWithHistory(`Switch ratio to ${e.target.value}`, () => {
+          state.currentRatio = e.target.value;
+          updateRatioUI();
+          updateOverlaysUI();
+          renderCanvas();
+          saveSettings();
+        });
       });
     });
 
@@ -582,6 +906,22 @@
       elements.selectFilesBtn.addEventListener('click', (e) => {
         triggerPhotoPicker(e);
       });
+    }
+    if (elements.zipFileInput) {
+      elements.zipFileInput.addEventListener('click', (e) => {
+        e.stopPropagation(); // Never bubble to dropZone
+      });
+      elements.zipFileInput.addEventListener('change', handleFileSelect);
+    }
+    if (elements.uploadZipBtn) {
+      elements.uploadZipBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (elements.zipFileInput) elements.zipFileInput.click();
+      });
+    }
+    if (elements.clearAllBtn) {
+      elements.clearAllBtn.addEventListener('click', clearAllMedia);
     }
     if (elements.emptySelectBtn) {
       elements.emptySelectBtn.addEventListener('click', (e) => {
@@ -688,70 +1028,128 @@
     // --- Watermark Controls ---
     if (elements.enableWatermarkCheck) {
       elements.enableWatermarkCheck.addEventListener('change', (e) => {
-        state.enableWatermark = e.target.checked;
-        toggleWatermarkFieldsUI();
-        updateWatermarkPreviewUI();
-        renderCanvas();
-        saveSettings();
+        runWithHistory(e.target.checked ? 'Enable watermark' : 'Disable watermark', () => {
+          state.enableWatermark = e.target.checked;
+          toggleWatermarkFieldsUI();
+          updateWatermarkPreviewUI();
+          renderCanvas();
+          saveSettings();
+        });
       });
     }
 
     if (elements.watermarkPresetSelect) {
       elements.watermarkPresetSelect.addEventListener('change', (e) => {
-        state.watermarkPreset = e.target.value;
-        if (elements.customWatermarkGroup) {
-          elements.customWatermarkGroup.style.display = state.watermarkPreset === 'custom' ? 'flex' : 'none';
-        }
-        updateWatermarkPreviewUI();
-        renderCanvas();
-        saveSettings();
+        runWithHistory('Change watermark preset', () => {
+          state.watermarkPreset = e.target.value;
+          if (elements.customWatermarkGroup) {
+            elements.customWatermarkGroup.style.display = state.watermarkPreset === 'custom' ? 'flex' : 'none';
+          }
+          syncNextSnoUI();
+          preventQueueSnoCollisions();
+          updateWatermarkPreviewUI();
+          updateQueueUI();
+          renderCanvas();
+          saveSettings();
+        });
       });
     }
 
     if (elements.customWatermarkInput) {
       elements.customWatermarkInput.addEventListener('input', (e) => {
+        touchDebouncedHistory('Edit watermark prefix');
         // Watermark ends up in filenames, so keep it filename-safe
         state.customWatermarkPrefix = sanitizeFilename(e.target.value).replace(/\s+/g, '-').toUpperCase();
         if (!e.target.value.trim()) state.customWatermarkPrefix = '';
+        syncNextSnoUI();
         updateWatermarkPreviewUI();
         renderCanvas();
         saveSettings();
+      });
+      elements.customWatermarkInput.addEventListener('blur', flushPendingHistory);
+    }
+
+    if (elements.watermarkPlacementSelect) {
+      elements.watermarkPlacementSelect.addEventListener('change', (e) => {
+        runWithHistory('Change watermark placement', () => {
+          state.watermarkPlacement = e.target.value;
+          renderCanvas();
+          saveSettings();
+        });
       });
     }
 
     if (elements.watermarkDateInput) {
       elements.watermarkDateInput.addEventListener('input', (e) => {
+        touchDebouncedHistory('Edit watermark date');
         const cleaned = e.target.value.replace(/[^0-9A-Za-z-]/g, '');
         if (cleaned !== e.target.value) e.target.value = cleaned;
         state.watermarkDate = cleaned;
+        syncNextSnoUI();
         updateWatermarkPreviewUI();
+        updateQueueUI();
         renderCanvas();
       });
       elements.watermarkDateInput.addEventListener('blur', (e) => {
         if (!e.target.value.trim()) {
           state.watermarkDate = getTodayDDMMYY();
           e.target.value = state.watermarkDate;
+          syncNextSnoUI();
           updateWatermarkPreviewUI();
+          updateQueueUI();
           renderCanvas();
         }
+        flushPendingHistory();
       });
     }
 
     if (elements.watermarkStartSnoInput) {
       elements.watermarkStartSnoInput.addEventListener('input', (e) => {
-        state.watermarkStartSno = clamp(parseInt(e.target.value, 10) || 1, 1, 99999);
+        touchDebouncedHistory('Set next SNO');
+        setNextSnoForCurrentKey(e.target.value);
         updateWatermarkPreviewUI();
-        updateQueueUI();
         renderCanvas();
-        saveSettings();
       });
       elements.watermarkStartSnoInput.addEventListener('blur', (e) => {
-        e.target.value = state.watermarkStartSno;
+        e.target.value = getNextSnoForCurrentKey();
+        flushPendingHistory();
+      });
+    }
+
+    if (elements.renumberQueueBtn) {
+      elements.renumberQueueBtn.addEventListener('click', () => {
+        if (state.photos.length === 0) {
+          showToast('Add some media first to renumber');
+          return;
+        }
+        const startVal = clamp(parseInt(elements.watermarkStartSnoInput ? elements.watermarkStartSnoInput.value : state.watermarkStartSno, 10) || 1, 1, 99999);
+        runWithHistory('Renumber queue SNOs', () => {
+          state.photos.forEach((p, idx) => {
+            p.sno = startVal + idx;
+          });
+          setNextSnoForCurrentKey(startVal + state.photos.length);
+          updateWatermarkPreviewUI();
+          updateQueueUI();
+          renderCanvas();
+        });
+        showToast(`Renumbered ${state.photos.length} items (#${formatSno(startVal)}–#${formatSno(startVal + state.photos.length - 1)})`);
+      });
+    }
+
+    if (elements.resetSnoBtn) {
+      elements.resetSnoBtn.addEventListener('click', () => {
+        runWithHistory('Reset SNO counter to 1', () => {
+          setNextSnoForCurrentKey(1);
+          updateWatermarkPreviewUI();
+          renderCanvas();
+        });
+        showToast('Next SNO counter reset to 001');
       });
     }
 
     if (elements.watermarkOpacitySlider) {
       elements.watermarkOpacitySlider.addEventListener('input', (e) => {
+        touchDebouncedHistory('Adjust watermark opacity');
         state.watermarkOpacity = parseInt(e.target.value, 10) / 100;
         if (elements.watermarkOpacityValue) {
           elements.watermarkOpacityValue.textContent = `${e.target.value}%`;
@@ -759,6 +1157,7 @@
         renderCanvas();
         saveSettings();
       });
+      elements.watermarkOpacitySlider.addEventListener('change', flushPendingHistory);
     }
 
     // --- Background & Framing Controls ---
@@ -773,41 +1172,51 @@
 
     if (elements.bgTypeSelect) {
       elements.bgTypeSelect.addEventListener('change', (e) => {
-        applyFramingSetting('bgType', e.target.value);
-        toggleBgOptionsUI(e.target.value);
-        updateFitStatusBadge();
-        renderCanvas();
+        runWithHistory('Change backdrop fill', () => {
+          applyFramingSetting('bgType', e.target.value);
+          toggleBgOptionsUI(e.target.value);
+          updateFitStatusBadge();
+          renderCanvas();
+        });
       });
     }
 
     if (elements.framingSelect) {
       elements.framingSelect.addEventListener('change', (e) => {
-        applyFramingSetting('framingMode', e.target.value);
-        updateFitStatusBadge();
-        renderCanvas();
+        runWithHistory('Change framing mode', () => {
+          applyFramingSetting('framingMode', e.target.value);
+          updateFitStatusBadge();
+          renderCanvas();
+        });
       });
     }
 
     if (elements.frostedStyleSelect) {
       elements.frostedStyleSelect.addEventListener('change', (e) => {
-        applyFramingSetting('frostedStyle', e.target.value);
-        renderCanvas();
+        runWithHistory('Change frosted style', () => {
+          applyFramingSetting('frostedStyle', e.target.value);
+          renderCanvas();
+        });
       });
     }
 
     if (elements.blurRadiusSlider) {
       elements.blurRadiusSlider.addEventListener('input', (e) => {
+        touchDebouncedHistory('Adjust backdrop blur');
         const radius = parseInt(e.target.value, 10);
         applyFramingSetting('blurRadius', radius);
         elements.blurRadiusValue.textContent = `${radius}px`;
         scheduleRender();
       });
+      elements.blurRadiusSlider.addEventListener('change', flushPendingHistory);
     }
 
     if (elements.edgeStyleSelect) {
       elements.edgeStyleSelect.addEventListener('change', (e) => {
-        applyFramingSetting('edgeStyle', e.target.value);
-        renderCanvas();
+        runWithHistory('Change edge style', () => {
+          applyFramingSetting('edgeStyle', e.target.value);
+          renderCanvas();
+        });
       });
     }
 
@@ -819,10 +1228,12 @@
           showToast('Add some media first');
           return;
         }
-        state.photos.forEach(p => {
-          FRAMING_KEYS.forEach(k => { p[k] = src[k]; });
+        runWithHistory('Apply framing to all items', () => {
+          state.photos.forEach(p => {
+            FRAMING_KEYS.forEach(k => { p[k] = src[k]; });
+          });
+          renderCanvas();
         });
-        renderCanvas();
         showToast(`Applied background & framing to all ${state.photos.length} items`);
       });
     }
@@ -830,36 +1241,44 @@
     // --- Caption Badge Layer ---
     if (elements.enableCaptionCheck) {
       elements.enableCaptionCheck.addEventListener('change', (e) => {
-        state.enableCaption = e.target.checked;
-        if (elements.captionFieldsGroup) {
-          elements.captionFieldsGroup.style.display = state.enableCaption ? 'flex' : 'none';
-        }
-        renderCanvas();
-        saveSettings();
+        runWithHistory(e.target.checked ? 'Enable caption badge' : 'Disable caption badge', () => {
+          state.enableCaption = e.target.checked;
+          if (elements.captionFieldsGroup) {
+            elements.captionFieldsGroup.style.display = state.enableCaption ? 'flex' : 'none';
+          }
+          renderCanvas();
+          saveSettings();
+        });
       });
     }
 
     if (elements.captionTextInput) {
       elements.captionTextInput.addEventListener('input', (e) => {
+        touchDebouncedHistory('Edit caption text');
         state.captionText = e.target.value;
         renderCanvas();
         saveSettings();
       });
+      elements.captionTextInput.addEventListener('blur', flushPendingHistory);
     }
 
     if (elements.captionPositionSelect) {
       elements.captionPositionSelect.addEventListener('change', (e) => {
-        state.captionPosition = e.target.value;
-        renderCanvas();
-        saveSettings();
+        runWithHistory('Move caption badge', () => {
+          state.captionPosition = e.target.value;
+          renderCanvas();
+          saveSettings();
+        });
       });
     }
 
     if (elements.captionStyleSelect) {
       elements.captionStyleSelect.addEventListener('change', (e) => {
-        state.captionStyle = e.target.value;
-        renderCanvas();
-        saveSettings();
+        runWithHistory('Change caption style', () => {
+          state.captionStyle = e.target.value;
+          renderCanvas();
+          saveSettings();
+        });
       });
     }
 
@@ -868,26 +1287,32 @@
       elements.zoomSlider.addEventListener('input', (e) => {
         const photo = getActivePhoto();
         if (!photo) return;
+        touchDebouncedHistory('Zoom media');
         setPhotoScale(photo, parseInt(e.target.value, 10) / 100);
       });
+      elements.zoomSlider.addEventListener('change', flushPendingHistory);
     }
 
     if (elements.panXSlider) {
       elements.panXSlider.addEventListener('input', (e) => {
         const photo = getActivePhoto();
         if (!photo) return;
+        touchDebouncedHistory('Pan horizontally');
         photo.panX = parseInt(e.target.value, 10);
         scheduleRender();
       });
+      elements.panXSlider.addEventListener('change', flushPendingHistory);
     }
 
     if (elements.panYSlider) {
       elements.panYSlider.addEventListener('input', (e) => {
         const photo = getActivePhoto();
         if (!photo) return;
+        touchDebouncedHistory('Pan vertically');
         photo.panY = parseInt(e.target.value, 10);
         scheduleRender();
       });
+      elements.panYSlider.addEventListener('change', flushPendingHistory);
     }
 
     // --- Transforms ---
@@ -895,8 +1320,10 @@
       elements.rotateLeftBtn.addEventListener('click', () => {
         const photo = getActivePhoto();
         if (!photo) return;
-        photo.rotation = (photo.rotation - 90 + 360) % 360;
-        renderCanvas();
+        runWithHistory('Rotate 90° left', () => {
+          photo.rotation = (photo.rotation - 90 + 360) % 360;
+          renderCanvas();
+        });
       });
     }
 
@@ -904,8 +1331,10 @@
       elements.flipHBtn.addEventListener('click', () => {
         const photo = getActivePhoto();
         if (!photo) return;
-        photo.flipH = !photo.flipH;
-        renderCanvas();
+        runWithHistory('Flip horizontal', () => {
+          photo.flipH = !photo.flipH;
+          renderCanvas();
+        });
       });
     }
 
@@ -913,9 +1342,11 @@
       elements.resetTransformBtn.addEventListener('click', () => {
         const photo = getActivePhoto();
         if (!photo) return;
-        resetPhotoTransform(photo);
-        syncControlsToPhoto(photo);
-        renderCanvas();
+        runWithHistory('Reset alignment', () => {
+          resetPhotoTransform(photo);
+          syncControlsToPhoto(photo);
+          renderCanvas();
+        });
         showToast('Photo alignment reset');
       });
     }
@@ -923,27 +1354,33 @@
     // --- Overlay Configuration & Upload ---
     if (elements.showOverlayCheck) {
       elements.showOverlayCheck.addEventListener('change', (e) => {
-        state.showOverlay = e.target.checked;
-        renderCanvas();
-        saveSettings();
+        runWithHistory(e.target.checked ? 'Show overlay' : 'Hide overlay', () => {
+          state.showOverlay = e.target.checked;
+          renderCanvas();
+          saveSettings();
+        });
       });
     }
 
     if (elements.overlayOpacitySlider) {
       elements.overlayOpacitySlider.addEventListener('input', (e) => {
+        touchDebouncedHistory('Adjust overlay opacity');
         state.overlayOpacity = parseInt(e.target.value, 10) / 100;
         elements.opacityValue.textContent = `${e.target.value}%`;
         renderCanvas();
         saveSettings();
       });
+      elements.overlayOpacitySlider.addEventListener('change', flushPendingHistory);
     }
 
     if (elements.activeOverlaySelect) {
       elements.activeOverlaySelect.addEventListener('change', (e) => {
-        state.activeOverlayId[state.currentRatio] = e.target.value;
-        updateOverlaysUI();
-        renderCanvas();
-        saveSettings();
+        runWithHistory('Switch overlay', () => {
+          state.activeOverlayId[state.currentRatio] = e.target.value;
+          updateOverlaysUI();
+          renderCanvas();
+          saveSettings();
+        });
       });
     }
 
@@ -980,6 +1417,7 @@
       const photo = getActivePhoto();
       if (!photo) return;
       e.preventDefault();
+      touchDebouncedHistory('Zoom media');
       const delta = e.deltaY < 0 ? 0.05 : -0.05;
       setPhotoScale(photo, photo.scale + delta);
     }, { passive: false });
@@ -1259,10 +1697,12 @@
       }
 
       item.addEventListener('click', () => {
-        state.activeOverlayId[currentRatio] = o.id;
-        updateOverlaysUI();
-        renderCanvas();
-        saveSettings();
+        runWithHistory('Select overlay', () => {
+          state.activeOverlayId[currentRatio] = o.id;
+          updateOverlaysUI();
+          renderCanvas();
+          saveSettings();
+        });
       });
 
       elements.overlayGallery.appendChild(item);
@@ -1329,6 +1769,65 @@
     const hasImgType = file.type && file.type.startsWith('image/');
     const hasImgExt = /\.(jpe?g|png|webp|avif|bmp|gif|svg|heic|heif|tiff?|tga|ico|jfif)$/i.test(file.name || '');
     return hasImgType || hasImgExt || isExoticImageFile(file);
+  }
+
+  function isZipFile(file) {
+    if (!file) return false;
+    const hasZipExt = /\.zip$/i.test(file.name || '');
+    const hasZipType = /zip/i.test(file.type || '');
+    return hasZipExt || hasZipType;
+  }
+
+  function inferMimeTypeFromName(filename) {
+    const ext = (filename || '').split('.').pop().toLowerCase();
+    const map = {
+      jpg: 'image/jpeg', jpeg: 'image/jpeg', jfif: 'image/jpeg',
+      png: 'image/png', webp: 'image/webp', avif: 'image/avif',
+      bmp: 'image/bmp', gif: 'image/gif', svg: 'image/svg+xml',
+      heic: 'image/heic', heif: 'image/heif', tif: 'image/tiff', tiff: 'image/tiff',
+      mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/quicktime',
+      webm: 'video/webm', mkv: 'video/x-matroska', avi: 'video/x-msvideo',
+      wmv: 'video/x-ms-wmv', flv: 'video/x-flv', '3gp': 'video/3gpp',
+      ogv: 'video/ogg', mpg: 'video/mpeg', mpeg: 'video/mpeg', zip: 'application/zip'
+    };
+    return map[ext] || '';
+  }
+
+  async function extractMediaFilesFromZip(zipFile, depth = 0) {
+    if (typeof window.JSZip === 'undefined') {
+      throw new Error('ZIP extractor library (jszip.min.js) not loaded');
+    }
+    showToast(`Extracting archive "${zipFile.name}"...`);
+    const zip = await JSZip.loadAsync(zipFile);
+    const entryPaths = Object.keys(zip.files).sort((a, b) =>
+      a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })
+    );
+
+    const extracted = [];
+    for (const entryPath of entryPaths) {
+      const entry = zip.files[entryPath];
+      if (!entry || entry.dir) continue;
+
+      // Skip macOS resource forks & Windows Explorer thumbnail DB junk
+      const normalizedPath = entryPath.replace(/\\/g, '/');
+      if (/^__MACOSX\//i.test(normalizedPath)) continue;
+      const leafName = normalizedPath.split('/').pop();
+      if (!leafName || leafName.startsWith('._') || /^(thumbs\.db|desktop\.ini|\.ds_store)$/i.test(leafName)) {
+        continue;
+      }
+
+      const probe = { name: leafName, type: inferMimeTypeFromName(leafName) };
+      if (isZipFile(probe) && depth < 2) {
+        const innerBlob = await entry.async('blob');
+        const innerZip = new File([innerBlob], leafName, { type: 'application/zip' });
+        const innerMedia = await extractMediaFilesFromZip(innerZip, depth + 1);
+        extracted.push(...innerMedia);
+      } else if (isImageFile(probe) || isVideoFile(probe)) {
+        const blob = await entry.async('blob');
+        extracted.push(new File([blob], leafName, { type: probe.type || blob.type || '' }));
+      }
+    }
+    return extracted;
   }
 
   function formatDuration(seconds) {
@@ -1607,16 +2106,44 @@
   }
 
   async function addFilesToQueue(files) {
-    const mediaFiles = files.filter(f => isImageFile(f) || isVideoFile(f));
+    const rawList = Array.from(files || []);
+    const expandedMedia = [];
+    let skipped = 0;
 
-    if (mediaFiles.length === 0) {
-      showToast('Unsupported file. Please drop any photo (JPG, PNG, HEIC, WEBP) or video (MP4, MOV, MKV, WEBM).');
+    for (const f of rawList) {
+      if (isZipFile(f)) {
+        try {
+          const innerFiles = await extractMediaFilesFromZip(f);
+          if (innerFiles.length === 0) {
+            showToast(`No supported photos or videos found inside "${f.name}"`);
+          } else {
+            expandedMedia.push(...innerFiles);
+          }
+        } catch (zipErr) {
+          console.error('Failed to extract ZIP:', f.name, zipErr);
+          showToast(`Could not open ZIP "${f.name}": ${zipErr.message}`);
+          skipped++;
+        }
+      } else if (isImageFile(f) || isVideoFile(f)) {
+        expandedMedia.push(f);
+      } else {
+        skipped++;
+      }
+    }
+
+    if (expandedMedia.length === 0) {
+      if (rawList.every(f => !isZipFile(f))) {
+        showToast('Unsupported file. Drop any photo (JPG, PNG, HEIC, WEBP), video (MP4, MOV, MKV), or Windows .ZIP.');
+      }
       return;
     }
 
+    flushPendingHistory();
+    const beforeUploadSnap = captureSnapshot(`Add ${expandedMedia.length > 1 ? expandedMedia.length + ' items' : expandedMedia[0].name}`);
+
     let loadedCount = 0;
-    const totalFiles = mediaFiles.length;
-    for (const [fileIdx, file] of mediaFiles.entries()) {
+    const totalFiles = expandedMedia.length;
+    for (const [fileIdx, file] of expandedMedia.entries()) {
       if (totalFiles > 1) {
         showToast(`Loading ${fileIdx + 1} of ${totalFiles}: ${file.name}`);
       }
@@ -1625,6 +2152,8 @@
           ? await loadVideoMedia(file)
           : await loadImageMedia(file);
 
+        mediaObj.sno = allocateNextSno();
+        registerMediaResource(mediaObj);
         state.photos.push(mediaObj);
         loadedCount++;
 
@@ -1637,11 +2166,12 @@
       } catch (err) {
         console.error('Failed to load file:', file.name, err);
         showToast(`Could not load ${file.name}: ${err.message}`);
+        skipped++;
       }
     }
 
-    const skipped = files.length - mediaFiles.length + (mediaFiles.length - loadedCount);
     if (loadedCount > 0) {
+      pushSnapshotIfChanged(beforeUploadSnap);
       showToast(`Added ${loadedCount} media file${loadedCount > 1 ? 's' : ''}${skipped ? ` (${skipped} skipped)` : ''}`);
     }
   }
@@ -1719,12 +2249,13 @@
     if (!active) return;
     const ratioTag = state.currentRatio.replace(':', 'x');
     const activeIdx = Math.max(0, state.activePhotoIndex);
-    const wmTag = state.enableWatermark ? `_${getWatermarkCodeForIndex(activeIdx)}` : '';
-    const filename = sanitizeFilename(`${active.name}_frame_${ratioTag}${wmTag}`) + '.png';
+    const wmCode = state.enableWatermark ? getWatermarkCodeForItem(active, activeIdx) : '';
+    const filename = buildExportFilename(active, ratioTag, wmCode, 'png', true);
     renderCanvas();
     canvasToBlob(elements.mainCanvas, 'image/png')
       .then(blob => {
         triggerBlobDownload(blob, filename);
+        if (state.enableWatermark && active.sno) markSnoUsed(active.sno);
         showToast(`Saved snapshot: ${filename}`);
       })
       .catch(err => showToast(`Snapshot failed: ${err.message}`));
@@ -1741,12 +2272,14 @@
       elements.downloadCurrentBtn.disabled = state.isExporting;
       elements.batchExportBtn.disabled = state.isExporting;
       if (elements.copyClipboardBtn) elements.copyClipboardBtn.disabled = state.isExporting;
+      if (elements.clearAllBtn) elements.clearAllBtn.disabled = state.isExporting;
     } else {
       elements.queueContainer.classList.remove('has-items');
       elements.emptyState.style.display = 'flex';
       elements.downloadCurrentBtn.disabled = true;
       elements.batchExportBtn.disabled = true;
       if (elements.copyClipboardBtn) elements.copyClipboardBtn.disabled = true;
+      if (elements.clearAllBtn) elements.clearAllBtn.disabled = true;
       state.activePhotoIndex = -1;
       stopVideoPreviewLoop();
       updateVideoPlayerUI(null);
@@ -1761,13 +2294,14 @@
 
     // Built with DOM APIs so file names can never inject HTML
     elements.queueList.innerHTML = '';
-    const startSno = parseInt(state.watermarkStartSno, 10) || 1;
+    const fallbackStart = getNextSnoForCurrentKey();
     state.photos.forEach((photo, index) => {
+      const itemSno = photo.sno || (fallbackStart + index);
       const item = document.createElement('div');
       item.className = `queue-thumb-item ${index === state.activePhotoIndex ? 'active' : ''}`;
       item.setAttribute('role', 'listitem');
       item.tabIndex = 0;
-      item.title = `${photo.name} (SNO ${formatSno(startSno + index)})`;
+      item.title = `${photo.name} (#${formatSno(itemSno)})`;
 
       const img = document.createElement('img');
       img.src = photo.img.src;
@@ -1775,6 +2309,13 @@
       img.alt = photo.name;
       img.draggable = false;
       item.appendChild(img);
+
+      if (state.enableWatermark) {
+        const snoPill = document.createElement('span');
+        snoPill.className = 'queue-thumb-sno';
+        snoPill.textContent = `#${formatSno(itemSno)}`;
+        item.appendChild(snoPill);
+      }
 
       if (photo.badgeTag) {
         const badge = document.createElement('span');
@@ -1851,34 +2392,49 @@
 
   function removePhotoFromQueue(index) {
     const removed = state.photos[index];
-    if (removed) {
+    if (!removed) return;
+
+    runWithHistory(`Remove ${removed.name}`, () => {
       if (removed.video) {
         removed.video.pause();
-        removed.video.removeAttribute('src');
-        removed.video.load();
       }
-      if (removed.srcUrl && removed.srcUrl.startsWith('blob:')) {
-        URL.revokeObjectURL(removed.srcUrl);
+      state.photos.splice(index, 1);
+      // Keep the same photo selected when an earlier item is removed
+      if (index < state.activePhotoIndex) {
+        state.activePhotoIndex -= 1;
       }
-    }
+      if (state.activePhotoIndex >= state.photos.length) {
+        state.activePhotoIndex = state.photos.length - 1;
+      }
+      stopVideoPreviewLoop();
+      if (state.activePhotoIndex >= 0) {
+        setActivePhoto(state.activePhotoIndex);
+      } else {
+        updateQueueUI();
+        updateWatermarkPreviewUI();
+        updateVideoPlayerUI(null);
+        renderCanvas();
+      }
+    });
+  }
 
-    state.photos.splice(index, 1);
-    // Keep the same photo selected when an earlier item is removed
-    if (index < state.activePhotoIndex) {
-      state.activePhotoIndex -= 1;
-    }
-    if (state.activePhotoIndex >= state.photos.length) {
-      state.activePhotoIndex = state.photos.length - 1;
-    }
-    stopVideoPreviewLoop();
-    if (state.activePhotoIndex >= 0) {
-      setActivePhoto(state.activePhotoIndex);
-    } else {
+  function clearAllMedia() {
+    if (state.photos.length === 0 || state.isExporting) return;
+    const total = state.photos.length;
+
+    runWithHistory(`Clear all (${total} items)`, () => {
+      state.photos.forEach(p => {
+        if (p && p.video) p.video.pause();
+      });
+      stopVideoPreviewLoop();
+      state.photos = [];
+      state.activePhotoIndex = -1;
       updateQueueUI();
       updateWatermarkPreviewUI();
       updateVideoPlayerUI(null);
       renderCanvas();
-    }
+    });
+    showToast(`Cleared all ${total} item${total !== 1 ? 's' : ''} (Ctrl+Z to undo)`);
   }
 
   function getActivePhoto() {
@@ -1979,10 +2535,15 @@
     if (!photo) return;
     if (e.type === 'mousedown' && e.button !== 0) return;
 
+    flushPendingHistory();
+
     // Two-finger pinch to zoom on touch screens
     if (e.touches && e.touches.length >= 2) {
       if (e.cancelable) e.preventDefault();
       state.isDragging = false;
+      if (!pendingPointerSnapshot) {
+        pendingPointerSnapshot = captureSnapshot('Zoom media');
+      }
       state.pinchStart = { dist: getTouchDistance(e), scale: photo.scale };
       return;
     }
@@ -1990,6 +2551,7 @@
     if (e.cancelable && e.type === 'touchstart') e.preventDefault();
     state.isDragging = true;
     elements.mainCanvas.classList.add('is-dragging');
+    pendingPointerSnapshot = captureSnapshot('Move media');
     state.dragStart = getPointerPos(e);
     state.initialPan = { x: photo.panX, y: photo.panY };
   }
@@ -2027,36 +2589,134 @@
       state.isDragging = false;
       elements.mainCanvas.classList.remove('is-dragging');
     }
+    if (pendingPointerSnapshot && !state.isDragging && !state.pinchStart) {
+      const snap = pendingPointerSnapshot;
+      pendingPointerSnapshot = null;
+      pushSnapshotIfChanged(snap);
+    }
   }
 
   // --- Keyboard Shortcuts ---
+  function isTextEditingElement(el) {
+    if (!el) return false;
+    if (el.isContentEditable) return true;
+    const tag = el.tagName;
+    if (tag === 'TEXTAREA') return true;
+    if (tag === 'INPUT') {
+      const t = (el.type || 'text').toLowerCase();
+      return !['range', 'checkbox', 'radio', 'button', 'submit', 'reset', 'file'].includes(t);
+    }
+    return false;
+  }
+
   function handleKeyboardShortcuts(e) {
+    if (document.querySelector('dialog[open]')) return;
+    const active = document.activeElement;
+
+    // Ctrl+Z (Undo) & Ctrl+Y / Ctrl+Shift+Z (Redo) work across the whole studio
+    // (including right after deleting the last photo, clicking Rotate/Sliders, etc.),
+    // except inside text-entry fields where native character undo is expected.
+    if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+      const k = (e.key || '').toLowerCase();
+      if (k === 'z' && !e.shiftKey) {
+        if (isTextEditingElement(active)) return;
+        e.preventDefault();
+        undo();
+        return;
+      }
+      if (k === 'y' || (k === 'z' && e.shiftKey)) {
+        if (isTextEditingElement(active)) return;
+        e.preventDefault();
+        redo();
+        return;
+      }
+      if (k === 'd' && e.shiftKey) {
+        e.preventDefault();
+        if (state.isExporting) return;
+        if (state.photos.length === 0) {
+          showToast('Add some photos or videos first');
+          return;
+        }
+        flushPendingHistory();
+        batchExportAll();
+        return;
+      }
+      return; // Leave other Ctrl/Cmd shortcuts alone
+    }
+
     const photo = getActivePhoto();
     if (!photo) return;
-    // Leave browser shortcuts (Ctrl +/- zoom, Ctrl+arrows, etc.) alone
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
-    const active = document.activeElement;
+    if (e.altKey) return;
     const tag = active ? active.tagName : '';
-    if (['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(tag) || (active && active.isContentEditable)) return;
-    if (document.querySelector('dialog[open]')) return;
+    if (['INPUT', 'SELECT', 'TEXTAREA'].includes(tag) || (active && active.isContentEditable)) return;
 
-    const step = e.shiftKey ? 20 : 5;
+    const moveStep = 10;
     let handled = true;
     switch (e.key) {
-      case 'ArrowLeft': setPhotoPan(photo, photo.panX - step, photo.panY); break;
-      case 'ArrowRight': setPhotoPan(photo, photo.panX + step, photo.panY); break;
-      case 'ArrowUp': setPhotoPan(photo, photo.panX, photo.panY - step); break;
-      case 'ArrowDown': setPhotoPan(photo, photo.panX, photo.panY + step); break;
+      case 'ArrowLeft':
+        if (e.shiftKey) {
+          touchDebouncedHistory('Move media');
+          setPhotoPan(photo, photo.panX - moveStep, photo.panY);
+        } else if (state.activePhotoIndex > 0) {
+          flushPendingHistory();
+          setActivePhoto(state.activePhotoIndex - 1);
+        }
+        break;
+      case 'ArrowRight':
+        if (e.shiftKey) {
+          touchDebouncedHistory('Move media');
+          setPhotoPan(photo, photo.panX + moveStep, photo.panY);
+        } else if (state.activePhotoIndex < state.photos.length - 1) {
+          flushPendingHistory();
+          setActivePhoto(state.activePhotoIndex + 1);
+        }
+        break;
+      case 'ArrowUp':
+        if (e.shiftKey) {
+          touchDebouncedHistory('Move media');
+          setPhotoPan(photo, photo.panX, photo.panY - moveStep);
+        } else if (state.activePhotoIndex > 0) {
+          flushPendingHistory();
+          setActivePhoto(state.activePhotoIndex - 1);
+        }
+        break;
+      case 'ArrowDown':
+        if (e.shiftKey) {
+          touchDebouncedHistory('Move media');
+          setPhotoPan(photo, photo.panX, photo.panY + moveStep);
+        } else if (state.activePhotoIndex < state.photos.length - 1) {
+          flushPendingHistory();
+          setActivePhoto(state.activePhotoIndex + 1);
+        }
+        break;
       case '+':
-      case '=': setPhotoScale(photo, photo.scale + 0.05); break;
+      case '=':
+        if (tag === 'BUTTON') { handled = false; break; }
+        touchDebouncedHistory('Zoom media');
+        setPhotoScale(photo, photo.scale + 0.05);
+        break;
       case '-':
-      case '_': setPhotoScale(photo, photo.scale - 0.05); break;
-      case 'PageDown': if (state.activePhotoIndex < state.photos.length - 1) setActivePhoto(state.activePhotoIndex + 1); break;
-      case 'PageUp': if (state.activePhotoIndex > 0) setActivePhoto(state.activePhotoIndex - 1); break;
+      case '_':
+        if (tag === 'BUTTON') { handled = false; break; }
+        touchDebouncedHistory('Zoom media');
+        setPhotoScale(photo, photo.scale - 0.05);
+        break;
+      case 'PageDown':
+        if (state.activePhotoIndex < state.photos.length - 1) {
+          flushPendingHistory();
+          setActivePhoto(state.activePhotoIndex + 1);
+        }
+        break;
+      case 'PageUp':
+        if (state.activePhotoIndex > 0) {
+          flushPendingHistory();
+          setActivePhoto(state.activePhotoIndex - 1);
+        }
+        break;
       default:
         handled = false;
     }
-    if (!handled && e.code === 'Space' && photo.mediaType === 'video') {
+    if (!handled && e.code === 'Space' && tag !== 'BUTTON' && photo.mediaType === 'video') {
       toggleActiveVideoPlayback();
       handled = true;
     }
@@ -2213,9 +2873,16 @@
       drawCaptionBadgeLayer(targetCtx, canvasWidth, canvasHeight);
     }
 
-    // Bottom-Left Faint Serial Watermark
+    // Faint Serial Watermark Layer (configurable placement)
     if (state.enableWatermark && watermarkCode) {
-      drawWatermarkLayer(targetCtx, watermarkCode, canvasWidth, canvasHeight, state.watermarkOpacity);
+      drawWatermarkLayer(
+        targetCtx,
+        watermarkCode,
+        canvasWidth,
+        canvasHeight,
+        state.watermarkOpacity,
+        state.watermarkPlacement
+      );
     }
   }
 
@@ -2224,7 +2891,9 @@
     const config = CONFIG.ratios[state.currentRatio] || CONFIG.ratios['4:5'];
     const photo = getActivePhoto();
     const activePhotoIndex = Math.max(0, state.activePhotoIndex);
-    const watermarkCode = state.enableWatermark ? getWatermarkCodeForIndex(activePhotoIndex) : '';
+    const watermarkCode = state.enableWatermark
+      ? (photo ? getWatermarkCodeForItem(photo, activePhotoIndex) : getWatermarkCodeForIndex(activePhotoIndex))
+      : '';
     renderItemToContext(ctx, photo, watermarkCode, config.width, config.height);
   }
 
@@ -2450,10 +3119,10 @@
   }
 
   /**
-   * Draws the faint, discreet bottom-left serial watermark
+   * Draws the faint, discreet serial watermark at the chosen corner/edge placement
    * Format: YENOH-RS-SM-DDMMYY-SNO (or YENOH-SL-BL-...)
    */
-  function drawWatermarkLayer(targetCtx, watermarkText, targetWidth, targetHeight, opacity) {
+  function drawWatermarkLayer(targetCtx, watermarkText, targetWidth, targetHeight, opacity, placement = 'bottom-left') {
     if (!watermarkText) return;
 
     targetCtx.save();
@@ -2462,10 +3131,51 @@
     // Small, crisp font scaled smoothly across all 4 ratios (4:5, 9:16, 1:1, 16:9)
     const fontSize = Math.max(12, Math.round(targetWidth * 0.0125));
     targetCtx.font = `${fontSize}px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace`;
-    
-    // Bottom-Left position with proportional padding
-    const posX = Math.round(targetWidth * 0.032);
-    const posY = targetHeight - Math.round(targetHeight * 0.024);
+
+    const marginX = Math.round(targetWidth * 0.032);
+    const marginY = Math.round(targetHeight * 0.024);
+    let posX = marginX;
+    let posY = targetHeight - marginY;
+
+    switch (placement) {
+      case 'bottom-center':
+        targetCtx.textAlign = 'center';
+        targetCtx.textBaseline = 'alphabetic';
+        posX = targetWidth / 2;
+        posY = targetHeight - marginY;
+        break;
+      case 'bottom-right':
+        targetCtx.textAlign = 'right';
+        targetCtx.textBaseline = 'alphabetic';
+        posX = targetWidth - marginX;
+        posY = targetHeight - marginY;
+        break;
+      case 'top-left':
+        targetCtx.textAlign = 'left';
+        targetCtx.textBaseline = 'top';
+        posX = marginX;
+        posY = marginY;
+        break;
+      case 'top-center':
+        targetCtx.textAlign = 'center';
+        targetCtx.textBaseline = 'top';
+        posX = targetWidth / 2;
+        posY = marginY;
+        break;
+      case 'top-right':
+        targetCtx.textAlign = 'right';
+        targetCtx.textBaseline = 'top';
+        posX = targetWidth - marginX;
+        posY = marginY;
+        break;
+      case 'bottom-left':
+      default:
+        targetCtx.textAlign = 'left';
+        targetCtx.textBaseline = 'alphabetic';
+        posX = marginX;
+        posY = targetHeight - marginY;
+        break;
+    }
 
     // Subtle dark stroke/shadow for readability on light photos while staying faint
     targetCtx.shadowColor = 'rgba(0, 0, 0, 0.85)';
@@ -2761,9 +3471,38 @@
     return canvasToBlob(canvas, mime, 0.95);
   }
 
-  function buildExportFilename(item, ratioTag, watermarkCode, ext) {
+  function getDownloadDateTimeParts(now = new Date()) {
+    const d = String(now.getDate()).padStart(2, '0');
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const y = now.getFullYear();
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    const ss = String(now.getSeconds()).padStart(2, '0');
+    return {
+      dateTag: `${d}-${m}-${y}`,
+      timeTag: `${hh}-${mm}-${ss}`
+    };
+  }
+
+  function getOverlayFilenameTag() {
+    if (!state.showOverlay) return 'No_Overlay';
+    const active = getActiveOverlay();
+    if (!active || !active.name) return 'No_Overlay';
+    const cleaned = active.name
+      .replace(/:/g, 'x')
+      .replace(/[()[\]{}]/g, ' ')
+      .trim()
+      .replace(/\s+/g, '_');
+    return sanitizeFilename(cleaned).replace(/_+/g, '_').replace(/^_|_$/g, '') || 'Overlay';
+  }
+
+  // Export filename format: DATE -> TIME -> OVERLAY_NAME (+ optional serial watermark)
+  function buildExportFilename(item, ratioTag, watermarkCode, ext, isSnapshot = false) {
+    const { dateTag, timeTag } = getDownloadDateTimeParts();
+    const overlayTag = getOverlayFilenameTag();
+    const frameTag = isSnapshot ? '_frame' : '';
     const wmTag = watermarkCode ? `_${watermarkCode}` : '';
-    return sanitizeFilename(`${item.name}_${ratioTag}${wmTag}`) + `.${ext}`;
+    return sanitizeFilename(`${dateTag}_${timeTag}_${overlayTag}${frameTag}${wmTag}`) + `.${ext}`;
   }
 
   function openProgressDialog(title) {
@@ -2784,9 +3523,10 @@
 
   function setExportButtonsDisabled(disabled) {
     const hasItems = state.photos.length > 0;
-    [elements.downloadCurrentBtn, elements.batchExportBtn, elements.copyClipboardBtn].forEach(btn => {
+    [elements.downloadCurrentBtn, elements.batchExportBtn, elements.copyClipboardBtn, elements.clearAllBtn].forEach(btn => {
       if (btn) btn.disabled = disabled || !hasItems;
     });
+    updateHistoryButtonsUI();
   }
 
   async function downloadCurrentPhoto() {
@@ -2796,7 +3536,7 @@
     const config = CONFIG.ratios[state.currentRatio] || CONFIG.ratios['4:5'];
     const ratioTag = state.currentRatio.replace(':', 'x');
     const activeIdx = Math.max(0, state.activePhotoIndex);
-    const watermarkCode = state.enableWatermark ? getWatermarkCodeForIndex(activeIdx) : '';
+    const watermarkCode = state.enableWatermark ? getWatermarkCodeForItem(media, activeIdx) : '';
 
     if (media.mediaType === 'video') {
       // Pause live preview during export so resources focus on recording
@@ -2823,6 +3563,7 @@
         elements.progressBarFill.style.width = '100%';
         const filename = buildExportFilename(media, ratioTag, watermarkCode, ext);
         triggerBlobDownload(blob, filename);
+        if (state.enableWatermark && media.sno) markSnoUsed(media.sno);
         showToast(`Downloaded Video: ${filename}`);
       } catch (err) {
         console.error(err);
@@ -2841,6 +3582,7 @@
       renderCanvas();
       const blob = await exportCanvasBlob(elements.mainCanvas, mime);
       triggerBlobDownload(blob, filename);
+      if (state.enableWatermark && media.sno) markSnoUsed(media.sno);
       showToast(`Downloaded: ${filename}`);
     } catch (err) {
       console.error(err);
@@ -2908,7 +3650,7 @@
         // Let the progress UI paint between items
         await new Promise(r => setTimeout(r, 0));
 
-        const watermarkCode = state.enableWatermark ? getWatermarkCodeForIndex(i) : '';
+        const watermarkCode = state.enableWatermark ? getWatermarkCodeForItem(item, i) : '';
 
         try {
           let blob;
@@ -2939,6 +3681,7 @@
             triggerBlobDownload(blob, filename);
             await new Promise(resolve => setTimeout(resolve, 400));
           }
+          if (state.enableWatermark && item.sno) markSnoUsed(item.sno);
           exported++;
         } catch (itemErr) {
           console.error('Batch export error:', item.name, itemErr);
@@ -2953,8 +3696,9 @@
         const zipBlob = await zip.generateAsync({ type: 'blob', compression: 'STORE' }, (meta) => {
           elements.progressBarFill.style.width = `${Math.round(meta.percent)}%`;
         });
-        const dateStr = sanitizeFilename(state.watermarkDate || getTodayDDMMYY());
-        const zipFilename = `SuperWomen_Media_${ratioTag}_${dateStr}.zip`;
+        const { dateTag, timeTag } = getDownloadDateTimeParts();
+        const overlayTag = getOverlayFilenameTag();
+        const zipFilename = sanitizeFilename(`${dateTag}_${timeTag}_${overlayTag}_Batch`) + '.zip';
         triggerBlobDownload(zipBlob, zipFilename);
       }
 

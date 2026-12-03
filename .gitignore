@@ -1,8 +1,11 @@
 # Large archives & exports
 *.zip
 27 nov post/
+2 dec/
 output/
+SuperWomen_Media*/
 WhatsApp Unknown*/
+WhatsApp Image*
 
 # Confidential / Local documents & invoices
 *.pdf

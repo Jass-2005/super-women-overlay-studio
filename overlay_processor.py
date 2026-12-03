@@ -11,10 +11,12 @@ Features:
 """
 
 import os
+import re
 import subprocess
 import sys
 import argparse
 import tempfile
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from PIL import Image, ImageFilter, ImageOps, ImageEnhance, ImageDraw, ImageFont
@@ -62,8 +64,36 @@ OVERLAY_MAP = {
 
 
 def get_today_ddmmyy() -> str:
-    now = datetime.now()
-    return now.strftime("%d%m%y")
+    return datetime.now().strftime("%d%m%y")
+
+
+def natural_sort_key(text: str):
+    return [int(c) if c.isdigit() else c.lower() for c in re.split(r"(\d+)", text)]
+
+
+def extract_zip_media(zip_path: Path, dest_dir: Path, all_exts: set) -> list:
+    extracted = []
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        infos = sorted(zf.infolist(), key=lambda i: natural_sort_key(i.filename))
+        for idx, info in enumerate(infos):
+            if info.is_dir():
+                continue
+            norm = info.filename.replace("\\", "/")
+            if norm.startswith("__MACOSX/"):
+                continue
+            leaf = Path(norm).name
+            if not leaf or leaf.startswith("._") or leaf.lower() in {"thumbs.db", "desktop.ini", ".ds_store"}:
+                continue
+            if Path(leaf).suffix.lower() not in all_exts:
+                continue
+            # Safe write avoiding Zip-Slip and collisions across subdirectories
+            safe_out = dest_dir / leaf
+            if safe_out.exists():
+                safe_out = dest_dir / f"{Path(leaf).stem}_{idx}{Path(leaf).suffix}"
+            with zf.open(info, "r") as src, open(safe_out, "wb") as dst:
+                dst.write(src.read())
+            extracted.append(safe_out)
+    return extracted
 
 
 def load_overlay(ratio_key: str, custom_overlay_path: str = None) -> Image.Image:
@@ -100,7 +130,13 @@ def generate_watermark_code(preset: str, date_str: str, sno: int, custom_prefix:
     return f"{prefix}-{date_str}-{sno:03d}"
 
 
-def build_watermark_layer(target_w: int, target_h: int, watermark_code: str, watermark_opacity: float) -> Image.Image:
+def build_watermark_layer(
+    target_w: int,
+    target_h: int,
+    watermark_code: str,
+    watermark_opacity: float,
+    position: str = "bottom-left",
+) -> Image.Image:
     wm_layer = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
     if not watermark_code:
         return wm_layer
@@ -108,17 +144,29 @@ def build_watermark_layer(target_w: int, target_h: int, watermark_code: str, wat
     font_size = max(12, int(round(target_w * 0.0125)))
 
     font = _load_watermark_font(font_size)
+    margin_x = int(round(target_w * 0.032))
+    margin_y = int(round(target_h * 0.024))
 
-    pos_x = int(round(target_w * 0.032))
-    pos_y = target_h - int(round(target_h * 0.024))
-    # anchor="ls" = left/baseline, matching the web studio's canvas fillText
+    if position == "bottom-center":
+        pos_x, pos_y, anchor = target_w // 2, target_h - margin_y, "ms"
+    elif position == "bottom-right":
+        pos_x, pos_y, anchor = target_w - margin_x, target_h - margin_y, "rs"
+    elif position == "top-left":
+        pos_x, pos_y, anchor = margin_x, margin_y, "lt"
+    elif position == "top-center":
+        pos_x, pos_y, anchor = target_w // 2, margin_y, "mt"
+    elif position == "top-right":
+        pos_x, pos_y, anchor = target_w - margin_x, margin_y, "rt"
+    else:  # bottom-left
+        pos_x, pos_y, anchor = margin_x, target_h - margin_y, "ls"
+
     shadow = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
     ImageDraw.Draw(shadow).text((pos_x + 1, pos_y + 1), watermark_code, font=font,
-                                fill=(0, 0, 0, int(alpha_int * 0.85)), anchor="ls")
+                                fill=(0, 0, 0, int(alpha_int * 0.85)), anchor=anchor)
     shadow = shadow.filter(ImageFilter.GaussianBlur(radius=1.5))
     wm_layer = Image.alpha_composite(wm_layer, shadow)
     ImageDraw.Draw(wm_layer).text((pos_x, pos_y), watermark_code, font=font,
-                                  fill=(255, 255, 255, alpha_int), anchor="ls")
+                                  fill=(255, 255, 255, alpha_int), anchor=anchor)
     return wm_layer
 
 
@@ -260,7 +308,8 @@ def process_image(
     blur_radius: int = 45,
     overlay_img: Image.Image = None,
     watermark_code: str = None,
-    watermark_opacity: float = 0.45
+    watermark_opacity: float = 0.45,
+    watermark_position: str = "bottom-left",
 ) -> bool:
     try:
         cfg = OVERLAY_MAP[ratio_key]
@@ -269,7 +318,9 @@ def process_image(
         with Image.open(input_path) as raw_img:
             img = ImageOps.exif_transpose(raw_img).convert("RGBA")
 
-        wm_layer = build_watermark_layer(target_w, target_h, watermark_code, watermark_opacity) if watermark_code else None
+        wm_layer = build_watermark_layer(
+            target_w, target_h, watermark_code, watermark_opacity, watermark_position
+        ) if watermark_code else None
         canvas = compose_rgba_frame(
             img=img,
             target_w=target_w,
@@ -312,7 +363,8 @@ def process_video(
     blur_radius: int = 45,
     overlay_img: Image.Image = None,
     watermark_code: str = None,
-    watermark_opacity: float = 0.45
+    watermark_opacity: float = 0.45,
+    watermark_position: str = "bottom-left",
 ) -> bool:
     tmp_raw_vid = None
     try:
@@ -339,7 +391,9 @@ def process_video(
         if not writer.isOpened():
             cap.release()
             raise RuntimeError("Could not open temporary video writer")
-        wm_layer = build_watermark_layer(target_w, target_h, watermark_code, watermark_opacity) if watermark_code else None
+        wm_layer = build_watermark_layer(
+            target_w, target_h, watermark_code, watermark_opacity, watermark_position
+        ) if watermark_code else None
 
         frame_idx = 0
         while True:
@@ -424,7 +478,7 @@ def main():
         "--input",
         "-i",
         required=True,
-        help="Input image file path or directory containing images"
+        help="Input photo, video, Windows .zip archive, or folder containing media"
     )
     parser.add_argument(
         "--output",
@@ -500,6 +554,12 @@ def main():
         default=0.45,
         help="Watermark opacity 0.15-0.9 (default: 0.45)"
     )
+    parser.add_argument(
+        "--watermark-position",
+        choices=["bottom-left", "bottom-center", "bottom-right", "top-left", "top-center", "top-right"],
+        default="bottom-left",
+        help="Watermark corner/center placement (default: bottom-left)"
+    )
 
     args = parser.parse_args()
 
@@ -517,62 +577,82 @@ def main():
     suffix = OVERLAY_MAP[ratio_key]["suffix"]
     all_exts = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
 
-    if input_path.is_file():
-        files = [input_path]
-    elif input_path.is_dir():
-        files = sorted(
-            [p for p in input_path.iterdir() if p.is_file() and p.suffix.lower() in all_exts],
-            key=lambda p: p.name.lower(),
+    tmp_zip_ctx = None
+    try:
+        if input_path.is_file() and input_path.suffix.lower() == ".zip":
+            tmp_zip_ctx = tempfile.TemporaryDirectory()
+            files = extract_zip_media(input_path, Path(tmp_zip_ctx.name), all_exts)
+            if not files:
+                print(f"No supported image or video files found inside {input_path}")
+                return
+        elif input_path.is_file():
+            files = [input_path]
+        elif input_path.is_dir():
+            files = sorted(
+                [p for p in input_path.iterdir() if p.is_file() and p.suffix.lower() in all_exts],
+                key=lambda p: natural_sort_key(p.name),
+            )
+            if not files:
+                print(f"No supported image or video files found in {input_path}")
+                return
+        else:
+            print(f"Input path not found: {input_path}", file=sys.stderr)
+            sys.exit(1)
+
+        if len(files) > 1:
+            print(f"Processing {len(files)} media files for {ratio_key} "
+                  f"(watermark: {'off' if args.no_watermark else args.watermark_preset}, start SNO: {args.start_sno})...")
+
+        overlay_name_raw = Path(args.overlay).stem if args.overlay else (
+            Path(OVERLAY_MAP[ratio_key]["filename"]).stem if OVERLAY_MAP[ratio_key]["filename"] else f"Overlay_{suffix}"
         )
-        if not files:
-            print(f"No supported image or video files found in {input_path}")
-            return
-    else:
-        print(f"Input path not found: {input_path}", file=sys.stderr)
-        sys.exit(1)
+        overlay_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", overlay_name_raw).strip("_") or "Overlay"
 
-    if len(files) > 1:
-        print(f"Processing {len(files)} media files for {ratio_key} "
-              f"(watermark: {'off' if args.no_watermark else args.watermark_preset}, start SNO: {args.start_sno})...")
+        count = 0
+        used_names = set()
+        for idx, f in enumerate(files):
+            current_sno = args.start_sno + idx
+            wm_code = None if args.no_watermark else generate_watermark_code(
+                args.watermark_preset, date_str, current_sno, args.custom_prefix)
+            wm_tag = f"_{wm_code}" if wm_code else ""
+            is_vid = f.suffix.lower() in VIDEO_EXTENSIONS
+            ext = "mp4" if is_vid else args.format
+            now_dt = datetime.now()
+            date_tag = now_dt.strftime("%d-%m-%Y")
+            time_tag = now_dt.strftime("%H-%M-%S")
+            out_name = f"{date_tag}_{time_tag}_{overlay_tag}{wm_tag}.{ext}"
+            # Avoid overwriting when two inputs export within the same second
+            n = 2
+            while out_name.lower() in used_names:
+                out_name = f"{date_tag}_{time_tag}_{overlay_tag}{wm_tag} ({n}).{ext}"
+                n += 1
+            used_names.add(out_name.lower())
+            out_file = output_dir / out_name
 
-    count = 0
-    used_names = set()
-    for idx, f in enumerate(files):
-        current_sno = args.start_sno + idx
-        wm_code = None if args.no_watermark else generate_watermark_code(
-            args.watermark_preset, date_str, current_sno, args.custom_prefix)
-        wm_tag = f"_{wm_code}" if wm_code else ""
-        is_vid = f.suffix.lower() in VIDEO_EXTENSIONS
-        ext = "mp4" if is_vid else args.format
-        out_name = f"{f.stem}_{suffix}{wm_tag}.{ext}"
-        # Avoid overwriting when two inputs share a stem (e.g. IMG_1.heic + IMG_1.jpg)
-        n = 2
-        while out_name.lower() in used_names:
-            out_name = f"{f.stem}_{suffix}{wm_tag} ({n}).{ext}"
-            n += 1
-        used_names.add(out_name.lower())
-        out_file = output_dir / out_name
+            common = dict(
+                input_path=f,
+                output_path=out_file,
+                ratio_key=ratio_key,
+                framing=args.framing,
+                bg_mode=args.bg_mode,
+                frosted_style=args.frosted_style,
+                blur_radius=blur,
+                overlay_img=overlay_img,
+                watermark_code=wm_code,
+                watermark_opacity=wm_opacity,
+                watermark_position=args.watermark_position,
+            )
+            ok = process_video(**common) if is_vid else process_image(**common)
+            if ok:
+                count += 1
 
-        common = dict(
-            input_path=f,
-            output_path=out_file,
-            ratio_key=ratio_key,
-            framing=args.framing,
-            bg_mode=args.bg_mode,
-            frosted_style=args.frosted_style,
-            blur_radius=blur,
-            overlay_img=overlay_img,
-            watermark_code=wm_code,
-            watermark_opacity=wm_opacity,
-        )
-        ok = process_video(**common) if is_vid else process_image(**common)
-        if ok:
-            count += 1
-
-    if len(files) > 1:
-        print(f"\nDone! Successfully processed {count}/{len(files)} media files into: {output_dir.resolve()}")
-    if count < len(files):
-        sys.exit(1)
+        if len(files) > 1:
+            print(f"\nDone! Successfully processed {count}/{len(files)} media files into: {output_dir.resolve()}")
+        if count < len(files):
+            sys.exit(1)
+    finally:
+        if tmp_zip_ctx is not None:
+            tmp_zip_ctx.cleanup()
 
 
 if __name__ == "__main__":

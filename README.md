@@ -6,12 +6,13 @@ A high-performance photo overlay and campaign framing engine with dual 4:5 / 9:1
 
 ## What's New
 
-1. **Discreet Bottom-Left Serial Watermarks**:
-   - **Preset 1**: `YENOH-RS-SM-{DATE}-{SNO}` (Sonia Maan Super Woman) &rarr; e.g. `YENOH-RS-SM-271126-001`
-   - **Preset 2**: `YENOH-SL-BL-{DATE}-{SNO}` (Samrala - Barjinder Lopon) &rarr; e.g. `YENOH-SL-BL-271126-001`
+1. **Non-Repeating Serial Watermarks & Custom Placement**:
+   - **Preset 1**: `YENOH-RS-SM-{DATE}-{SNO}` (Sonia Maan Super Woman) &rarr; e.g. `YENOH-RS-SM-031226-001`
+   - **Preset 2**: `YENOH-SL-BL-{DATE}-{SNO}` (Samrala - Barjinder Lopon) &rarr; e.g. `YENOH-SL-BL-031226-001`
+   - **Preset 3**: `YENOH-PB-GEN-{DATE}-{SNO}` (Punjab General Campaign)
    - **Custom Preset**: Define your own campaign prefix code.
-   - **Auto-Incrementing SNO**: Set your starting serial number (e.g. `1`), and in batch mode every photo automatically gets the next serial number (`001`, `002`, `003`...) embedded discreetly in the bottom-left and in the export filename!
-   - Adjustable faint opacity (15%–90%, default 45%) and crisp monospace font with drop shadow for legibility on all photos.
+   - **Persistent Auto-Incrementing SNO**: Every uploaded post gets its own sequential serial number (`001`, `002`, `003`...) saved per campaign & date in browser storage so new posts added later (or after reloads/deletions) **never repeat** earlier SNOs. Includes **Renumber Queue** and **Reset Counter (1)** actions.
+   - **Watermark Placement**: Choose **Bottom Left**, **Bottom Center**, **Bottom Right**, **Top Left**, **Top Center**, or **Top Right**, plus adjustable faint opacity (15%–90%).
 
 2. **Expanded Aspect Ratios**:
    - **4:5 Feed Post** (`1080 × 1350 px`)
@@ -33,10 +34,11 @@ A high-performance photo overlay and campaign framing engine with dual 4:5 / 9:1
 
 ---
 
-7. **Quality-of-life**:
-   - Your settings (watermark preset, SNO, caption, overlay, export format, ratio, theme) are remembered between visits.
-   - Background & framing choices carry over to newly added photos; **Apply These Settings to All Items** copies them to the whole queue.
-   - Pinch-to-zoom on touch screens; keyboard: arrows move, `+`/`-` zoom, `PgUp`/`PgDn` switch photos, `Space` plays/pauses video.
+7. **Quality-of-life, Universal Media & Shortcuts**:
+   - Supports **ALL photos (JPG, PNG, iPhone HEIC/HEIF, WEBP, TIFF)**, **videos (MP4, MOV, MKV, AVI, WEBM)**, and **Windows `.ZIP` archives** (`📦 Upload .ZIP` or drag-and-drop).
+   - Export filenames follow **`{DATE}_{TIME}_{OVERLAY_NAME}`** (e.g., `03-12-2026_01-35-00_Super_Women_4x5_Official_YENOH-RS-SM-031226-001.png`).
+   - Your settings (watermark preset, non-repeating SNO counters, placement, caption, overlay, export format, ratio, theme) are saved between visits.
+   - Keyboard shortcuts: **`Arrow` keys** scroll between photos/videos, **`Shift + Arrows`** reposition/move the active media, **`+`/`-`** zoom, **`Ctrl + Z` / `Ctrl + Y`** undo/redo, **`Ctrl + Shift + D`** download all, **`Space`** plays/pauses video.
 
 ---
 
